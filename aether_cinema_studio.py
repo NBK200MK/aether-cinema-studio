@@ -1319,3 +1319,138 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# === BEGIN AETHER STUDIO OP SPELL UI v1.4.2 ===
+def _install_op_spell_ui():
+    import tkinter as _tk
+    import aether_cue_compiler as _acc
+    if getattr(AetherCinemaApp, "_op_spell_v142", False):
+        return
+    AetherCinemaApp._op_spell_v142 = True
+    _orig_init = AetherCinemaApp.__init__
+
+    def _find_button(node, substr):
+        for ch in node.winfo_children():
+            if isinstance(ch, _tk.Button) and substr in str(ch.cget("text")):
+                return ch
+            hit = _find_button(ch, substr)
+            if hit is not None:
+                return hit
+        return None
+
+    def _patched_init(self, *args, **kwargs):
+        _orig_init(self, *args, **kwargs)
+        self.op_movie_var = _tk.StringVar(value="")
+        self.op_vibe_var = _tk.StringVar(value="")
+        self._last_seen_manifest_title = ""
+
+        copy_btn = _find_button(self.root, "Copy Prompt")
+        paste_btn = _find_button(self.root, "Paste & Apply")
+        if copy_btn is not None:
+            parent = copy_btn.master
+            box = _tk.Frame(parent, bg="#0D141F", highlightbackground="#00D8FF", highlightthickness=1, padx=8, pady=6)
+            lbl = _tk.Label(
+                box,
+                text="🎬 TARGET FILM / SHOW (TYPE ANY TITLE OR LOAD .SRT):",
+                bg="#0D141F", fg="#00D8FF", font=("Segoe UI", 8, "bold"), anchor="w",
+            )
+            lbl.pack(fill="x")
+            row_in = _tk.Frame(box, bg="#0D141F")
+            row_in.pack(fill="x", pady=(3, 2))
+            ent_movie = _tk.Entry(
+                row_in, textvariable=self.op_movie_var, bg="#070A0F", fg="#F5F7FA",
+                insertbackground="#38FF7A", relief="flat", font=("Segoe UI", 10, "bold"),
+            )
+            ent_movie.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 4))
+            _tk.Button(
+                row_in, text="✕", command=lambda: (self.op_movie_var.set(""), self.op_vibe_var.set(""), ent_movie.focus_set()),
+                bg="#1C2433", fg="#9AA5B8", relief="flat", padx=6, cursor="hand2",
+            ).pack(side="right")
+
+            _tk.Label(
+                box, text="Optional DOP / Stock Vibe (e.g. Roger Deakins neon rain, 35mm noir):",
+                bg="#0D141F", fg="#8B949E", font=("Segoe UI", 7), anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+            ent_vibe = _tk.Entry(
+                box, textvariable=self.op_vibe_var, bg="#070A0F", fg="#38FF7A",
+                insertbackground="#38FF7A", relief="flat", font=("Consolas", 8),
+            )
+            ent_vibe.pack(fill="x", ipady=2, pady=(2, 3))
+
+            chips = _tk.Frame(box, bg="#0D141F")
+            chips.pack(fill="x")
+            for short, full_t, vibe_t in (
+                ("BR 2049", "Blade Runner 2049 (2017)", "Roger Deakins sodium-vapor orange & rain-soaked cyan neon"),
+                ("Dune 2", "Dune: Part Two (2024)", "Greig Fraser Arrakis spice ochre & Fremen deep-blue"),
+                ("Alien", "Alien (1979)", "Nostromo wet industrial tungsten & MU-TH-UR CRT green"),
+                ("Matrix", "The Matrix (1999)", "P31 phosphor code green & Nebuchadnezzar arc-weld cyan"),
+            ):
+                _tk.Button(
+                    chips, text=short,
+                    command=lambda ft=full_t, vt=vibe_t: (self.op_movie_var.set(ft), self.op_vibe_var.set(vt)),
+                    bg="#161F2E", fg="#C9D1D9", activebackground="#00D8FF", activeforeground="#070A0F",
+                    relief="flat", font=("Consolas", 7, "bold"), padx=5, pady=1, cursor="hand2",
+                ).pack(side="left", padx=(0, 3))
+
+            mgr = copy_btn.winfo_manager()
+            if mgr == "pack":
+                box.pack(fill="x", pady=(4, 6), before=copy_btn)
+            elif mgr == "grid":
+                gi = copy_btn.grid_info()
+                box.grid(row=max(0, int(gi.get("row", 1))), column=int(gi.get("column", 0)), sticky="ew", pady=(4, 6))
+
+            def _on_copy_op_spell():
+                typed = self.op_movie_var.get().strip()
+                vibe = self.op_vibe_var.get().strip()
+                man = getattr(self, "manifest", None) or {}
+                spell = _acc.build_op_colorist_spell(man, movie_override=typed, vibe_note=vibe)
+                self.root.clipboard_clear()
+                self.root.clipboard_append(spell)
+                self.root.update()
+                target_lbl = typed or man.get("movie_title") or "Selected Film"
+                if hasattr(self, "status_var"):
+                    if not typed and "demo" in str(man.get("movie_title", "")).lower():
+                        self.status_var.set("Copied OP Spell (Demo) — TIP: Type ANY movie in the Cyan box above & click again!")
+                        ent_movie.focus_set()
+                    else:
+                        self.status_var.set(f"⚡ Copied OP Cinematographer Spell for '{target_lbl}'! Paste into Grok/Claude/ChatGPT/Gemini.")
+
+            copy_btn.configure(command=_on_copy_op_spell)
+
+        if paste_btn is not None:
+            _orig_paste_cmd = paste_btn.cget("command")
+            def _on_paste_op_palette():
+                try:
+                    raw = self.root.clipboard_get()
+                    clean_states = _acc.extract_ai_palette_json(raw)
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(json.dumps(clean_states))
+                    self.root.update()
+                    typed = self.op_movie_var.get().strip()
+                    if typed and getattr(self, "manifest", None):
+                        self.manifest["movie_title"] = typed
+                except Exception:
+                    pass
+                if _orig_paste_cmd:
+                    self.root.tk.call(_orig_paste_cmd)
+            paste_btn.configure(command=_on_paste_op_palette)
+
+        # Auto-sync movie entry box whenever user loads a real non-demo .SRT!
+        def _poll_manifest_title():
+            try:
+                man = getattr(self, "manifest", None) or {}
+                mt = str(man.get("movie_title") or "").strip()
+                if mt and mt != self._last_seen_manifest_title:
+                    self._last_seen_manifest_title = mt
+                    if "demo" not in mt.lower():
+                        cleaned = _acc.clean_release_movie_title(mt) or mt
+                        self.op_movie_var.set(cleaned)
+            except Exception:
+                pass
+            self.root.after(600, _poll_manifest_title)
+        self.root.after(600, _poll_manifest_title)
+
+    AetherCinemaApp.__init__ = _patched_init
+
+_install_op_spell_ui()
+# === END AETHER STUDIO OP SPELL UI v1.4.2 ===

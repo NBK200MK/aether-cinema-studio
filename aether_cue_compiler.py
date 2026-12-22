@@ -978,3 +978,129 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# === BEGIN AETHER OP SPELL v1.4.2 ===
+import re as _op_re
+import json as _op_json
+
+_JUNK_TOKENS = _op_re.compile(
+    r"\b(2160p|1080p|720p|480p|4k|uhd|bluray|blu-ray|brrip|bdrip|web-dl|webrip|hdrip|dvdrip|remux|"  # quality
+    r"x264|x265|h264|h265|hevc|av1|10bit|hdr|hdr10|dv|dolby|vision|atmos|truehd|dts|aac|ac3|eac3|"     # codecs
+    r"proper|repack|extended|unrated|directors\.cut|theatrical|imax|sdh|hi|eng|english|en|sub|subs)\b",
+    _op_re.IGNORECASE,
+)
+
+def clean_release_movie_title(raw_name: str) -> str:
+    s = str(raw_name or "").strip()
+    s = _op_re.sub(r"\.(srt|ass|ssa|vtt|sub|zip|mkv|mp4)$", "", s, flags=_op_re.IGNORECASE)
+    s = s.replace(".", " ").replace("_", " ").strip()
+    yr_m = _op_re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    year = yr_m.group(1) if yr_m else ""
+    if yr_m:
+        s = s[:yr_m.start()].strip(" -()[\t")
+    s = _JUNK_TOKENS.sub(" ", s)
+    s = _op_re.sub(r"\s+", " ", s).strip(" -_[]()")
+    if not s or s.lower() in {"active srt", "demo", "english", "en", "subtitles", "subtitle", "track1"}:
+        return ""
+    return f"{s} ({year})" if year and year not in s else s
+
+def extract_ai_palette_json(raw_clip: str) -> dict:
+    txt = str(raw_clip or "").strip()
+    txt = _op_re.sub(r"^```(?:json)?\s*", "", txt, flags=_op_re.IGNORECASE)
+    txt = _op_re.sub(r"\s*```$", "", txt)
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("No JSON object { ... } found in clipboard.")
+    blob = _op_re.sub(r",\s*([}\]])", r"\1", txt[start:end + 1])
+    parsed = _op_json.loads(blob)
+    if isinstance(parsed, dict) and "states" in parsed and isinstance(parsed["states"], dict):
+        return parsed["states"]
+    return parsed
+
+def build_op_colorist_spell(
+    manifest: dict | None = None,
+    movie_override: str = "",
+    vibe_note: str = "",
+) -> str:
+    man = manifest or {}
+    loaded_title = str(man.get("movie_title") or "").strip()
+    is_demo = "abyss" in loaded_title.lower() and "demo" in loaded_title.lower()
+    chosen_title = movie_override.strip() or ("" if is_demo else clean_release_movie_title(loaded_title)) or loaded_title or "Any Film (Specify Title)"
+    override_differs_from_demo = is_demo and bool(movie_override.strip()) and ("abyss" not in movie_override.lower())
+
+    # Sample up to 14 evenly-spaced real SRT beats ONLY when they belong to the target movie (never leak Abyss demo lines into another movie!)
+    beats_section = ""
+    raw_cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
+    if raw_cues and not override_differs_from_demo:
+        step = max(1, len(raw_cues) // 14)
+        picked = raw_cues[::step][:14]
+        lines = []
+        for c in picked:
+            if isinstance(c, dict):
+                tc = c.get("start_tc") or c.get("tc") or c.get("start_sec", "")
+                st = c.get("state") or c.get("archetype", "")
+                tx = str(c.get("text") or c.get("sample_text") or c.get("hud_header") or "").replace("\n", " ")[:110]
+                lines.append(f"  - [{tc}] ({st}) {tx}")
+        if lines:
+            beats_section = "\nSAMPLED TIMECODED BEATS FROM LOADED .SRT:\n" + "\n".join(lines) + "\n"
+
+    vibe_line = f'  CREATIVE LUT : "{vibe_note.strip()}"' if vibe_note.strip() else "  CREATIVE LUT : Authentic theatrical Director of Photography (DOP) film stock, split-toning & diegetic practicals"
+    return "\n".join([
+        "You are an Academy Award-winning Master Film Colorist (Company 3 Senior DI) and ASC/BSC Director of Photography,",
+        "co-engineering a dark-room Mini-LED / OLED bias-lighting and multi-zone RGB swarm score for:",
+        "",
+        f'  TARGET WORK  : "{chosen_title}"',
+        vibe_line,
+        beats_section.rstrip(),
+        "==========================================================================",",
+        "PHASE 1 — PHOTOCHEMICAL & DIEGETIC RECALL (DO THIS INTERNALLY FIRST)",
+        "==========================================================================",",
+        f'1. Recall the exact visual grammar of "{chosen_title}": its Director of Photography, camera/film stock pipeline,',
+        "   production design, and theatrical color-timing LUT.",
+        "2. Identify the world's real DIEGETIC light sources (sodium streetlamps, CRT monitors, starship corridors, neon rain,",
+        "   candlelight, desert sun bounce, weapon/engine plasma, bioluminescence, firelight).",
+        "3. Establish KEY vs. SHADOW SPLIT-TONING (35-180 deg hue separation) so addressable LED strips paint 3D spatial depth.",
+        "",
+        "==========================================================================",",
+        "PHASE 2 — DARK-ROOM MINI-LED / OLED OPTICAL PHYSICS RULES (MANDATORY)",
+        "==========================================================================",",
+        "- CHIAROSCURO BRIGHTNESS CEILING (`lifx_hsbk` = [Hue 0-360, Sat 0-100, Bri 14-48, Kelvin 1800-7500]):",
+        "  * NEVER exceed 48% room brightness (blinding light ruins Mini-LED/OLED black floors & human dark adaptation).",
+        "  * Quiet/dread: 14-20% Bri | Dialogue/suspense: 18-28% Bri | Action/awe: 26-36% Bri | Peak Crisis ONLY: 38-48% Bri.",
+        "- AVOID MUDDY OLIVE: Never pair Hue 38-55 with low saturation at low brightness; use warm Hue 18-34 + Kelvin 2000-2700K.",
+        "- SPATIAL GRADIENT COUNTERWEIGHTS:",
+        "  * `phosphor_primary`   : Dominant diegetic key-light hex (#RRGGBB) — HUD primary & WLED gradient start.",
+        "  * `phosphor_secondary` : Split-tone shadow counterweight hex (#RRGGBB) — WLED/Adalight gradient end.",
+        "  * `stick_rgb`          : High-chroma jewel-tone accent hex (#RRGGBB, >=85% sat) for thumbstick rings / PC ARGB.",
+        f'- IN-UNIVERSE CALLOUT (`hud_header`): <= 28 uppercase chars naming a real location/system/faction from "{chosen_title}"',
+        "  (NEVER use 'The Abyss', 'Deep Core', or underwater terms unless this work is actually set underwater!).",
+        "",
+        "==========================================================================",",
+        "PHASE 3 — MAP ALL 8 ENGINE ARCHETYPE SLOTS TO THIS WORK'S DRAMATIC ARC",
+        "==========================================================================",",
+        "Keep these EXACT 8 JSON slot keys, translating each slot into THIS work's world:",
+        '  1. "ABYSSAL_ISOLATION"    -> [QUIET VOID / NOCTURNAL DREAD] Solitude, vast scale, deep shadow (Bri 14-20).',
+        '  2. "COMMAND_TELEMETRY"    -> [OPERATIONS / FOCUSED DIALOGUE] Interiors, investigation, planning (Bri 18-25).',
+        '  3. "SONAR_PING_CADENCE"   -> [SUSPENSE / STEALTH & PULSE] Ticking-clock tension, stalking threat (Bri 18-26).',
+        '  4. "TACTICAL_SUBMERSIBLE" -> [KINETIC PURSUIT / MOMENTUM] Chases, vehicles/machinery, adrenaline (Bri 25-34).',
+        '  5. "HULL_HAZARD"          -> [PEAK CRISIS / COMBAT & IMPACT] Maximum danger, alarms, climax (Bri 38-48).',
+        '  6. "BIOLUM_CONTACT"       -> [WONDER / THE UNCANNY & AWE] Revelation, magic/sci-fi awe, epiphany (Bri 26-38).',
+        '  7. "SURFACE_BREATH"       -> [SAFE HAVEN / INTIMACY & RELIEF] Golden warmth, tenderness, exhale (Bri 22-30).',
+        '  8. "FINAL_ASCENT"         -> [CATHARSIS / END-CREDITS AFTERGLOW] Defining thematic chord at fade-out (Bri 24-35).',
+        "",
+        "OUTPUT CONTRACT: Reply with ONLY a single valid raw JSON object (no prose before or after) matching this exact schema:",
+        "{",
+        '  "ABYSSAL_ISOLATION": {"hud_header": "LOCATION // MOOD", "lifx_hsbk": [210, 82, 16, 3600], "phosphor_primary": "#00B4D8", "phosphor_secondary": "#1D3557", "stick_rgb": "#0096C7"},',
+        '  "COMMAND_TELEMETRY": {"hud_header": "...", "lifx_hsbk": [195, 45, 22, 3800], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
+        '  "SONAR_PING_CADENCE": {"hud_header": "...", "lifx_hsbk": [170, 70, 22, 3600], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
+        '  "TACTICAL_SUBMERSIBLE": {"hud_header": "...", "lifx_hsbk": [26, 90, 30, 2800], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
+        '  "HULL_HAZARD": {"hud_header": "...", "lifx_hsbk": [8, 96, 44, 2400], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
+        '  "BIOLUM_CONTACT": {"hud_header": "...", "lifx_hsbk": [285, 82, 34, 4400], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
+        '  "SURFACE_BREATH": {"hud_header": "...", "lifx_hsbk": [32, 65, 26, 2700], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
+        '  "FINAL_ASCENT": {"hud_header": "...", "lifx_hsbk": [215, 72, 28, 3500], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."}',
+        "}",
+    ])
+
+build_ai_colorist_prompt = build_op_colorist_spell
+# === END AETHER OP SPELL v1.4.2 ===
