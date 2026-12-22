@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+r"""
+aether_hardware_bridge.py (v1.4 — Universal Multi-Strip & Smart-Light Swarm Engine)
+Zero-Dependency Direct LAN, USB-Serial, & Smart-Bridge Driver for Aether Cinema Studio.
+
+Drives ANY number of cheap generic RGB LED strips and smart lights simultaneously using
+ONLY the Python standard library (`socket`, `struct`, `ctypes`, `urllib.request`):
+  1. `wled_udp`      — WLED Realtime UDP (:21324 DRGB, up to 490px/strip + 2-color gradient sweep)
+  2. `magichome_tcp` — MagicHome / Flux-LED / Zengge $8 Wi-Fi 12V/24V 5050 RGB strips (TCP :5577)
+  3. `usb_adalight`  — Generic $10 USB PC Ambient Strips (Win32 kernel32 COM1..32 @ 115200, zero pyserial)
+  4. `wiz_udp`       — WiZ / Philips Smart Wi-Fi bulbs & strips (UDP :38899 `setPilot`)
+  5. `govee_udp`     — Govee LAN Control RGBIC strips & bars (UDP :4003, multicast scan :4001)
+  6. `yeelight_tcp`  — Yeelight / Xiaomi LAN strips & bulbs (TCP :55443 smooth JSON-RPC)
+  7. `lifx_udp`      — Native 49-byte binary HSBK `Light::SetColor` (UDP :56700)
+  8. `openrgb_tcp`   — OpenRGB SDK (:6742) for Legion Go 2 sticks, keyboards, & PC ARGB headers
+  9. `ha_webhook`    — Home Assistant Local Bridge (Tuya/SmartLife, Philips Hue, Kasa, Matter, Zigbee)
+"""
+
+from __future__ import annotations
+
+import colorsys
+import ctypes
+import ipaddress
+import json
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+LIFX_UDP_PORT = 56700
+WLED_UDP_PORT = 21324
+WIZ_UDP_PORT = 38899
+GOVEE_SCAN_MCAST = "239.255.255.250"
+GOVEE_SCAN_PORT = 4001
+GOVEE_LISTEN_PORT = 4002
+GOVEE_CMD_PORT = 4003
+MAGICHOME_TCP_PORT = 5577
+YEELIGHT_TCP_PORT = 55443
+OPENRGB_DEFAULT_HOST = "127.0.0.1"
+OPENRGB_DEFAULT_PORT = 6742
+
+ORGB_MAGIC = b"ORGB"
+NET_PACKET_ID_REQUEST_CONTROLLER_COUNT = 0
+NET_PACKET_ID_SET_CLIENT_NAME = 50
+NET_PACKET_ID_RGBCONTROLLER_UPDATELEDS = 1050
+NET_PACKET_ID_RGBCONTROLLER_SETCUSTOMMODE = 1100
+
+SUPPORTED_PROTOCOLS: dict[str, str] = {
+    "wled_udp": "WLED Addressable Strip (UDP :21324 — ESP32/WS2812B)",
+    "magichome_tcp": "MagicHome / Flux-LED Cheap Wi-Fi Strip (TCP :5577)",
+    "usb_adalight": "USB Serial Ambient Strip (Adalight COM Port @ 115200)",
+    "wiz_udp": "WiZ / Philips Smart Wi-Fi Strip or Bulb (UDP :38899)",
+    "govee_udp": "Govee LAN Control RGBIC Strip / Bar (UDP :4003)",
+    "yeelight_tcp": "Yeelight / Xiaomi LAN Strip or Bulb (TCP :55443)",
+    "lifx_udp": "LIFX Smart Bulb / Beam / Z-Strip (UDP :56700)",
+    "openrgb_tcp": "OpenRGB SDK (Go 2 Sticks / PC ARGB Headers :6742)",
+    "ha_webhook": "Home Assistant Local Bridge (Tuya / Hue / Matter / Kasa)",
+}
+
+SUPPORTED_ZONES: dict[str, str] = {
+    "ROOM_ENVELOPE": "Room Chiaroscuro Floor (15–48% Dark-Room Safe)",
+    "GRADIENT_SWEEP": "Addressable Gradient Sweep (Primary -> Secondary)",
+    "PHOSPHOR_PRIMARY": "Primary HUD Phosphor Accent",
+    "PHOSPHOR_SECONDARY": "Secondary Split-Tone Accent",
+    "STICK_ACCENT": "High-Saturation Controller / Bias Accent",
+}
+
+
+def validate_lan_ip(target_ip: str, allow_broadcast: bool = True) -> str:
+    ip_s = (target_ip or "").strip()
+    if allow_broadcast and ip_s == "255.255.255.255":
+        return ip_s
+    ip_obj = ipaddress.IPv4Address(ip_s)
+    if ip_obj.is_loopback or ip_obj.is_private or (allow_broadcast and ip_s.endswith(".255")):
+        return ip_s
+    raise ValueError(f"Refusing to send local lighting packet to public WAN IP: {ip_s}")
+
+
+def validate_lan_lifx_ip(target_ip: str) -> str:
+    return validate_lan_ip(target_ip or "255.255.255.255", allow_broadcast=True)
+
+
+def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
+    h = str(hex_str).lstrip("#")
+    if len(h) != 6:
+        return (255, 176, 0)
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _hsbk_to_rgb_dimmed(hsbk: list[int]) -> tuple[int, int, int, int]:
+    h, s, b, _ = hsbk
+    bri_pct = max(5, min(100, int(b)))
+    r, g, bl = colorsys.hsv_to_rgb((h % 360) / 360.0, max(0.0, min(1.0, s / 100.0)), bri_pct / 100.0)
+    return (int(round(r * 255)), int(round(g * 255)), int(round(bl * 255)), bri_pct)
+
+
+def resolve_zone_colors(
+    profile: dict[str, Any],
+    zone: str,
+) -> tuple[tuple[int, int, int], tuple[int, int, int], int]:
+    scheme = profile.get("abyssprog_scheme") or {}
+    p_rgb = _hex_to_rgb(scheme.get("phosphor_primary", "#FFB000"))
+    s_rgb = _hex_to_rgb(scheme.get("phosphor_secondary", "#00D8FF"))
+    st_tup = profile.get("stick_rgb_tuple") or list(_hex_to_rgb(profile.get("stick_rgb", "#FF3B00")))
+    stick_rgb = (int(st_tup[0]), int(st_tup[1]), int(st_tup[2]))
+    r_env, g_env, b_env, bri_pct = _hsbk_to_rgb_dimmed(profile.get("lifx_hsbk", [30, 80, 24, 3200]))
+
+    scale = bri_pct / 100.0
+    if zone == "PHOSPHOR_PRIMARY":
+        c = (int(p_rgb[0] * scale), int(p_rgb[1] * scale), int(p_rgb[2] * scale))
+        return c, c, bri_pct
+    if zone == "PHOSPHOR_SECONDARY":
+        c = (int(s_rgb[0] * scale), int(s_rgb[1] * scale), int(s_rgb[2] * scale))
+        return c, c, bri_pct
+    if zone == "STICK_ACCENT":
+        return stick_rgb, stick_rgb, max(35, bri_pct)
+    if zone == "GRADIENT_SWEEP":
+        c1 = (int(p_rgb[0] * scale), int(p_rgb[1] * scale), int(p_rgb[2] * scale))
+        c2 = (int(s_rgb[0] * scale), int(s_rgb[1] * scale), int(s_rgb[2] * scale))
+        return c1, c2, bri_pct
+    env_c = (r_env, g_env, b_env)
+    return env_c, env_c, bri_pct
+
+
+def build_pixel_gradient(
+    rgb_start: tuple[int, int, int],
+    rgb_end: tuple[int, int, int],
+    led_count: int,
+) -> bytes:
+    n = max(1, min(490, int(led_count)))
+    if n == 1 or rgb_start == rgb_end:
+        return bytes(rgb_start) * n
+    buf = bytearray(n * 3)
+    r1, g1, b1 = rgb_start
+    r2, g2, b2 = rgb_end
+    denom = float(n - 1)
+    for i in range(n):
+        t = i / denom
+        off = i * 3
+        buf[off] = int(round(r1 + (r2 - r1) * t))
+        buf[off + 1] = int(round(g1 + (g2 - g1) * t))
+        buf[off + 2] = int(round(b1 + (b2 - b1) * t))
+    return bytes(buf)
+
+
+# LIFX LAN Official Firmware Guardrails:
+#   - LIFX Wi-Fi microcontrollers lock up / drop off Wi-Fi if flooded >20 packets/sec.
+#   - Enforce an 85ms minimum inter-packet floor (~11.7 Hz ceiling, well below 20 Hz limit)
+#     plus rolling uint8 sequence numbers (1..255) so out-of-order UDP frames never stall fades.
+LIFX_MIN_INTERVAL_SEC = 0.085
+_LIFX_SEQ_LOCK = threading.Lock()
+_LIFX_SEQ_COUNTER = 0
+_LIFX_LAST_SEND_TS: dict[str, float] = {}
+_LIFX_POWER_AWAKE_IPS: set[str] = set()
+
+
+def _next_lifx_seq() -> int:
+    global _LIFX_SEQ_COUNTER
+    with _LIFX_SEQ_LOCK:
+        _LIFX_SEQ_COUNTER = (_LIFX_SEQ_COUNTER % 255) + 1
+        return _LIFX_SEQ_COUNTER
+
+
+def build_lifx_setpower_packet(
+    power_on: bool = True,
+    duration_ms: int = 400,
+    source_id: int = 0xAE74E201,
+    sequence: int | None = None,
+) -> bytes:
+    """42-byte LIFX `Light::SetPower` (type 117) packet to wake bulbs cleanly without cloud API."""
+    seq = (_next_lifx_seq() if sequence is None else int(sequence)) & 0xFF
+    frame = struct.pack("<HHI", 42, 0x3400, source_id & 0xFFFFFFFF)
+    frame_addr = struct.pack("<Q6sBB", 0, b"\x00" * 6, 0, seq)
+    proto_hdr = struct.pack("<QHH", 0, 117, 0)
+    level = 65535 if power_on else 0
+    payload = struct.pack("<HI", level, max(0, int(duration_ms)))
+    return frame + frame_addr + proto_hdr + payload
+
+
+def build_lifx_setcolor_packet(
+    hsbk_u16: list[int] | tuple[int, int, int, int],
+    duration_ms: int = 1200,
+    source_id: int = 0xAE74E201,
+    sequence: int | None = None,
+) -> bytes:
+    seq = (_next_lifx_seq() if sequence is None else int(sequence)) & 0xFF
+    frame = struct.pack("<HHI", 49, 0x3400, source_id & 0xFFFFFFFF)
+    # res_required=0, ack_required=0 (0x00): fire-and-forget prevents bulb ACK-queue exhaustion!
+    frame_addr = struct.pack("<Q6sBB", 0, b"\x00" * 6, 0, seq)
+    proto_hdr = struct.pack("<QHH", 0, 102, 0)
+    h16, s16, b16, k16 = (
+        int(hsbk_u16[0]) & 0xFFFF,
+        int(hsbk_u16[1]) & 0xFFFF,
+        int(hsbk_u16[2]) & 0xFFFF,
+        max(1500, min(9000, int(hsbk_u16[3]))),
+    )
+    payload = struct.pack("<BHHHHI", 0, h16, s16, b16, k16, max(0, int(duration_ms)))
+    return frame + frame_addr + proto_hdr + payload
+
+
+def send_lifx_lan_hsbk(
+    hsbk_u16: list[int],
+    duration_ms: int = 1200,
+    target_ip: str = "255.255.255.255",
+    respect_rate_limit: bool = True,
+) -> tuple[bool, str]:
+    try:
+        target_ip = validate_lan_lifx_ip(target_ip)
+    except ValueError as exc:
+        return False, str(exc)
+
+    # Hard firmware-safe pacing guard (prevents >12 Hz UDP storms from locking LIFX Wi-Fi MCU)
+    now = time.monotonic()
+    with _LIFX_SEQ_LOCK:
+        last_ts = _LIFX_LAST_SEND_TS.get(target_ip, 0.0)
+        wait_needed = LIFX_MIN_INTERVAL_SEC - (now - last_ts)
+        if respect_rate_limit and wait_needed > 0:
+            # Reserve the slot rather than dropping or flooding
+            _LIFX_LAST_SEND_TS[target_ip] = now + wait_needed
+        else:
+            wait_needed = 0.0
+            _LIFX_LAST_SEND_TS[target_ip] = now
+        needs_wake = target_ip not in _LIFX_POWER_AWAKE_IPS
+        _LIFX_POWER_AWAKE_IPS.add(target_ip)
+
+    if wait_needed > 0:
+        time.sleep(min(0.12, wait_needed))
+
+    pkt = build_lifx_setcolor_packet(hsbk_u16, duration_ms=duration_ms)
+    try:
+        # Uses OS ephemeral outbound port (never binds fixed UDP 9877/56700 -> zero daemon collisions!)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(0.25)
+            if needs_wake:
+                sock.sendto(build_lifx_setpower_packet(True, duration_ms=250), (target_ip, LIFX_UDP_PORT))
+            sock.sendto(pkt, (target_ip, LIFX_UDP_PORT))
+        return True, f"LIFX {target_ip}"
+    except OSError as exc:
+        return False, f"LIFX ({exc})"
+
+
+def build_wled_drgb_packet(
+    rgb_start: tuple[int, int, int],
+    rgb_end: tuple[int, int, int],
+    led_count: int = 60,
+    timeout_sec: int = 255,
+) -> bytes:
+    hdr = struct.pack("<BB", 2, max(1, min(255, int(timeout_sec))))
+    return hdr + build_pixel_gradient(rgb_start, rgb_end, led_count)
+
+
+def send_wled_udp(
+    target_ip: str,
+    rgb_start: tuple[int, int, int],
+    rgb_end: tuple[int, int, int],
+    led_count: int = 60,
+    port: int = WLED_UDP_PORT,
+) -> tuple[bool, str]:
+    try:
+        ip_s = validate_lan_ip(target_ip, allow_broadcast=True)
+        pkt = build_wled_drgb_packet(rgb_start, rgb_end, led_count=led_count)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            if ip_s.endswith(".255"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(0.2)
+            sock.sendto(pkt, (ip_s, int(port)))
+        return True, f"WLED {ip_s} ({led_count}px)"
+    except Exception as exc:
+        return False, f"WLED {target_ip} ({exc})"
+
+
+def build_magichome_rgb_packet(rgb: tuple[int, int, int]) -> bytes:
+    r, g, b = (max(0, min(255, int(c))) for c in rgb)
+    body = [0x31, r, g, b, 0x00, 0x00, 0x0F]
+    body.append(sum(body) & 0xFF)
+    return bytes(body)
+
+
+def send_magichome_tcp(target_ip: str, rgb: tuple[int, int, int], port: int = MAGICHOME_TCP_PORT) -> tuple[bool, str]:
+    try:
+        ip_s = validate_lan_ip(target_ip, allow_broadcast=False)
+        pwr_on = bytes([0x71, 0x23, 0x0F, (0x71 + 0x23 + 0x0F) & 0xFF])
+        col_pkt = build_magichome_rgb_packet(rgb)
+        with socket.create_connection((ip_s, int(port)), timeout=0.35) as sock:
+            sock.sendall(pwr_on)
+            sock.sendall(col_pkt)
+        return True, f"MagicHome {ip_s}"
+    except Exception as exc:
+        return False, f"MagicHome {target_ip} ({exc})"
+
+
+def build_adalight_packet(
+    rgb_start: tuple[int, int, int],
+    rgb_end: tuple[int, int, int],
+    led_count: int = 60,
+) -> bytes:
+    n = max(1, min(490, int(led_count)))
+    cnt_minus_one = n - 1
+    hi = (cnt_minus_one >> 8) & 0xFF
+    lo = cnt_minus_one & 0xFF
+    chk = hi ^ lo ^ 0x55
+    return b"Ada" + bytes([hi, lo, chk]) + build_pixel_gradient(rgb_start, rgb_end, n)
+
+
+class _DCB(ctypes.Structure):
+    _fields_ = [
+        ("DCBlength", ctypes.c_ulong), ("BaudRate", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+        ("wReserved", ctypes.c_ushort), ("XonLim", ctypes.c_ushort), ("XoffLim", ctypes.c_ushort),
+        ("ByteSize", ctypes.c_ubyte), ("Parity", ctypes.c_ubyte), ("StopBits", ctypes.c_ubyte),
+        ("XonChar", ctypes.c_char), ("XoffChar", ctypes.c_char), ("ErrorChar", ctypes.c_char),
+        ("EofChar", ctypes.c_char), ("EvtChar", ctypes.c_char), ("wReserved1", ctypes.c_ushort),
+    ]
+
+
+def send_usb_adalight(
+    com_port: str,
+    rgb_start: tuple[int, int, int],
+    rgb_end: tuple[int, int, int],
+    led_count: int = 60,
+    baud: int = 115200,
+) -> tuple[bool, str]:
+    pkt = build_adalight_packet(rgb_start, rgb_end, led_count=led_count)
+    port_clean = com_port.strip().upper()
+    if sys.platform != "win32":
+        dev_p = Path(com_port.strip())
+        if not dev_p.exists():
+            return False, f"USB {com_port} offline"
+        try:
+            with dev_p.open("wb", buffering=0) as fp:
+                fp.write(pkt)
+            return True, f"Adalight {com_port} ({led_count}px)"
+        except OSError as exc:
+            return False, f"Adalight ({exc})"
+
+    if not port_clean.startswith("COM") or not port_clean[3:].isdigit():
+        return False, f"Invalid COM port: {com_port}"
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    INVALID = ctypes.c_void_p(-1).value
+    handle = k32.CreateFileW(f"\\\\.\\{port_clean}", 0xC0000000, 0, None, 3, 0, None)
+    if handle == INVALID or handle == 0:
+        return False, f"USB {port_clean} not connected"
+    try:
+        dcb = _DCB()
+        dcb.DCBlength = ctypes.sizeof(_DCB)
+        if k32.GetCommState(handle, ctypes.byref(dcb)):
+            dcb.BaudRate = int(baud)
+            dcb.ByteSize = 8
+            dcb.Parity = 0
+            dcb.StopBits = 0
+            dcb.flags = 0x0001
+            k32.SetCommState(handle, ctypes.byref(dcb))
+        written = ctypes.c_ulong(0)
+        buf = ctypes.create_string_buffer(pkt, len(pkt))
+        if not k32.WriteFile(handle, buf, len(pkt), ctypes.byref(written), None):
+            return False, f"Adalight {port_clean} write err"
+        return True, f"Adalight {port_clean} ({led_count}px)"
+    finally:
+        k32.CloseHandle(handle)
+
+
+def send_wiz_udp(target_ip: str, rgb: tuple[int, int, int], dimming_pct: int = 30) -> tuple[bool, str]:
+    try:
+        ip_s = validate_lan_ip(target_ip, allow_broadcast=True)
+        peak = max(1, rgb[0], rgb[1], rgb[2])
+        scale = 255.0 / peak
+        nr, ng, nb = (min(255, int(round(c * scale))) for c in rgb)
+        msg = json.dumps({
+            "id": 1, "method": "setPilot",
+            "params": {"state": True, "r": nr, "g": ng, "b": nb, "dimming": max(10, min(100, int(dimming_pct)))},
+        }).encode("utf-8")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            if ip_s.endswith(".255"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(0.2)
+            sock.sendto(msg, (ip_s, WIZ_UDP_PORT))
+        return True, f"WiZ {ip_s}"
+    except Exception as exc:
+        return False, f"WiZ {target_ip} ({exc})"
+
+
+def send_govee_udp(target_ip: str, rgb: tuple[int, int, int], brightness_pct: int = 30) -> tuple[bool, str]:
+    try:
+        ip_s = validate_lan_ip(target_ip, allow_broadcast=False)
+        peak = max(1, rgb[0], rgb[1], rgb[2])
+        scale = 255.0 / peak
+        nr, ng, nb = (min(255, int(round(c * scale))) for c in rgb)
+        pkt_color = json.dumps({
+            "msg": {"cmd": "colorwc", "data": {"color": {"r": nr, "g": ng, "b": nb}, "colorTemInKelvin": 0}}
+        }).encode("utf-8")
+        pkt_bri = json.dumps({
+            "msg": {"cmd": "brightness", "data": {"value": max(1, min(100, int(brightness_pct)))}}
+        }).encode("utf-8")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.2)
+            sock.sendto(pkt_color, (ip_s, GOVEE_CMD_PORT))
+            sock.sendto(pkt_bri, (ip_s, GOVEE_CMD_PORT))
+        return True, f"Govee {ip_s}"
+    except Exception as exc:
+        return False, f"Govee {target_ip} ({exc})"
+
+
+def send_yeelight_tcp(
+    target_ip: str, rgb: tuple[int, int, int], brightness_pct: int = 30, duration_ms: int = 1000
+) -> tuple[bool, str]:
+    try:
+        ip_s = validate_lan_ip(target_ip, allow_broadcast=False)
+        peak = max(1, rgb[0], rgb[1], rgb[2])
+        scale = 255.0 / peak
+        nr, ng, nb = (min(255, int(round(c * scale))) for c in rgb)
+        rgb_int = max(1, (nr << 16) | (ng << 8) | nb)
+        fade = max(30, int(duration_ms))
+        cmds = (
+            json.dumps({"id": 1, "method": "set_power", "params": ["on", "smooth", fade]}) + "\r\n"
+            + json.dumps({"id": 2, "method": "set_rgb", "params": [rgb_int, "smooth", fade]}) + "\r\n"
+            + json.dumps({"id": 3, "method": "set_bright", "params": [max(1, min(100, int(brightness_pct))), "smooth", fade]}) + "\r\n"
+        ).encode("utf-8")
+        with socket.create_connection((ip_s, YEELIGHT_TCP_PORT), timeout=0.35) as sock:
+            sock.sendall(cmds)
+        return True, f"Yeelight {ip_s}"
+    except Exception as exc:
+        return False, f"Yeelight {target_ip} ({exc})"
+
+
+def send_home_assistant_bridge(
+    endpoint_url: str,
+    rgb: tuple[int, int, int],
+    brightness_pct: int,
+    duration_ms: int,
+    state_key: str,
+    bearer_token: str = "",
+    entity_id: str = "all",
+) -> tuple[bool, str]:
+    parsed = urllib.parse.urlparse(endpoint_url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False, "HA URL invalid"
+    host = parsed.hostname.lower()
+    if not (host.endswith(".local") or host == "localhost"):
+        try:
+            validate_lan_ip(host, allow_broadcast=False)
+        except ValueError as exc:
+            return False, str(exc)
+
+    peak = max(1, rgb[0], rgb[1], rgb[2])
+    scale = 255.0 / peak
+    nr, ng, nb = (min(255, int(round(c * scale))) for c in rgb)
+    if "/api/services/light/" in parsed.path:
+        body: dict[str, Any] = {
+            "entity_id": entity_id or "all",
+            "rgb_color": [nr, ng, nb],
+            "brightness_pct": max(1, min(100, int(brightness_pct))),
+            "transition": round(max(0.1, duration_ms / 1000.0), 2),
+        }
+    else:
+        body = {
+            "state": state_key,
+            "rgb_color": [nr, ng, nb],
+            "brightness_pct": max(1, min(100, int(brightness_pct))),
+            "transition_sec": round(max(0.1, duration_ms / 1000.0), 2),
+        }
+    headers = {"Content-Type": "application/json"}
+    if bearer_token.strip():
+        headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+    req = urllib.request.Request(endpoint_url.strip(), data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
+            _ = resp.read(256)
+        return True, f"HA Bridge ({host})"
+    except Exception as exc:
+        return False, f"HA Bridge ({exc})"
+
+
+def _orgb_send(sock: socket.socket, dev_idx: int, pkt_id: int, payload: bytes = b"") -> None:
+    sock.sendall(struct.pack("<4sIII", ORGB_MAGIC, dev_idx, pkt_id, len(payload)) + payload)
+
+
+def _orgb_recv(sock: socket.socket) -> tuple[int, int, bytes]:
+    hdr = b""
+    while len(hdr) < 16:
+        chunk = sock.recv(16 - len(hdr))
+        if not chunk:
+            raise ConnectionError("OpenRGB socket closed.")
+        hdr += chunk
+    magic, dev_idx, pkt_id, data_len = struct.unpack("<4sIII", hdr)
+    if magic != ORGB_MAGIC or data_len > 4 * 1024 * 1024:
+        raise ValueError("Invalid OpenRGB header.")
+    body = b""
+    while len(body) < data_len:
+        chunk = sock.recv(min(65536, data_len - len(body)))
+        if not chunk:
+            raise ConnectionError("OpenRGB payload truncated.")
+        body += chunk
+    return dev_idx, pkt_id, body
+
+
+def push_openrgb_color(
+    rgb_tuple: list[int] | tuple[int, int, int],
+    host: str = OPENRGB_DEFAULT_HOST,
+    port: int = OPENRGB_DEFAULT_PORT,
+    led_fill_count: int = 48,
+) -> tuple[bool, str]:
+    r, g, b = (max(0, min(255, int(c))) for c in rgb_tuple[:3])
+    try:
+        validate_lan_ip(host, allow_broadcast=False)
+        with socket.create_connection((host, int(port)), timeout=0.12) as sock:
+            sock.settimeout(0.25)
+            _orgb_send(sock, 0, NET_PACKET_ID_SET_CLIENT_NAME, b"AetherCinemaStudio\x00")
+            _orgb_send(sock, 0, NET_PACKET_ID_REQUEST_CONTROLLER_COUNT, b"")
+            _, _, cnt_body = _orgb_recv(sock)
+            if len(cnt_body) < 4:
+                return False, "OpenRGB empty"
+            count = min(16, struct.unpack("<I", cnt_body[:4])[0])
+            if count == 0:
+                return False, "OpenRGB: 0 dev"
+            n_leds = max(8, min(512, int(led_fill_count)))
+            color_u32 = struct.pack("<BBBB", r, g, b, 0) * n_leds
+            inner = struct.pack("<H", n_leds) + color_u32
+            payload = struct.pack("<I", len(inner)) + inner
+            for dev_idx in range(count):
+                _orgb_send(sock, dev_idx, NET_PACKET_ID_RGBCONTROLLER_SETCUSTOMMODE, b"")
+                _orgb_send(sock, dev_idx, NET_PACKET_ID_RGBCONTROLLER_UPDATELEDS, payload)
+            return True, f"OpenRGB ({count} dev)"
+    except OSError:
+        return False, "OpenRGB offline"
+    except Exception as exc:
+        return False, f"OpenRGB ({exc})"
+
+
+RAINMETER_CANDIDATES = (
+    Path(r"C:\Program Files\Rainmeter\Rainmeter.exe"),
+    Path(r"C:\Program Files (x86)\Rainmeter\Rainmeter.exe"),
+)
+
+
+def trigger_rainmeter_refresh() -> tuple[bool, str]:
+    for exe in RAINMETER_CANDIDATES:
+        if exe.exists():
+            try:
+                subprocess.Popen([str(exe), "!RefreshApp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, "Rainmeter✓"
+            except OSError:
+                return False, "Rainmeter err"
+    return False, "No Rainmeter"
+
+
+def discover_lighting_fleet(timeout_sec: float = 0.65) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _add(name: str, proto: str, target: str, zone: str = "ROOM_ENVELOPE", leds: int = 60) -> None:
+        key = (proto, target)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            found.append({"name": name, "protocol": proto, "target": target, "zone": zone, "led_count": leds, "enabled": True})
+
+    try:
+        with socket.create_connection((OPENRGB_DEFAULT_HOST, OPENRGB_DEFAULT_PORT), timeout=0.12):
+            _add("OpenRGB (Sticks & PC ARGB)", "openrgb_tcp", "127.0.0.1", zone="STICK_ACCENT", leds=48)
+    except OSError:
+        pass
+
+    try:
+        lifx_get_svc = struct.pack("<HHIQ6sBBQHH", 36, 0x3400, 0xAE74E202, 0, b"\x00" * 6, 0, 1, 0, 2, 0)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.settimeout(timeout_sec)
+            s.sendto(lifx_get_svc, ("255.255.255.255", LIFX_UDP_PORT))
+            while True:
+                try:
+                    data, (ip, _) = s.recvfrom(512)
+                    if len(data) >= 36:
+                        _add(f"LIFX Light ({ip})", "lifx_udp", ip, zone="ROOM_ENVELOPE", leds=1)
+                except socket.timeout:
+                    break
+    except OSError:
+        pass
+
+    try:
+        wiz_probe = b'{"method":"getSystemConfig","params":{}}'
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.settimeout(timeout_sec)
+            s.sendto(wiz_probe, ("255.255.255.255", WIZ_UDP_PORT))
+            while True:
+                try:
+                    data, (ip, _) = s.recvfrom(1024)
+                    if b"result" in data or b"mac" in data:
+                        _add(f"WiZ RGB Light ({ip})", "wiz_udp", ip, zone="PHOSPHOR_PRIMARY", leds=1)
+                except socket.timeout:
+                    break
+    except OSError:
+        pass
+
+    try:
+        govee_probe = b'{"msg":{"cmd":"scan","data":{"account_topic":"reserve"}}}'
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("", GOVEE_LISTEN_PORT))
+            s.settimeout(timeout_sec)
+            s.sendto(govee_probe, (GOVEE_SCAN_MCAST, GOVEE_SCAN_PORT))
+            while True:
+                try:
+                    data, (ip, _) = s.recvfrom(1024)
+                    if b"scan" in data:
+                        _add(f"Govee RGBIC Strip ({ip})", "govee_udp", ip, zone="PHOSPHOR_SECONDARY", leds=30)
+                except socket.timeout:
+                    break
+    except OSError:
+        pass
+
+    if sys.platform == "win32":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        INVALID = ctypes.c_void_p(-1).value
+        for n in range(1, 21):
+            port_name = f"COM{n}"
+            h = k32.CreateFileW(f"\\\\.\\{port_name}", 0xC0000000, 0, None, 3, 0, None)
+            if h != INVALID and h != 0:
+                k32.CloseHandle(h)
+                _add(f"USB Adalight Strip ({port_name})", "usb_adalight", port_name, zone="GRADIENT_SWEEP", leds=60)
+
+    return found
+
+
+def default_lighting_fleet(lifx_ip: str = "255.255.255.255") -> list[dict[str, Any]]:
+    return [
+        {"name": "LIFX LAN Broadcast", "protocol": "lifx_udp", "target": lifx_ip or "255.255.255.255", "zone": "ROOM_ENVELOPE", "led_count": 1, "enabled": True},
+        {"name": "OpenRGB (Go 2 Sticks / PC ARGB)", "protocol": "openrgb_tcp", "target": "127.0.0.1", "zone": "STICK_ACCENT", "led_count": 48, "enabled": True},
+    ]
+
+
+def dispatch_single_device(
+    device: dict[str, Any],
+    state_key: str,
+    profile: dict[str, Any],
+    bridge_auth_token: str = "",
+) -> tuple[bool, str]:
+    if not device.get("enabled", True):
+        return False, "disabled"
+
+    proto = str(device.get("protocol", "")).strip().lower()
+    target = str(device.get("target", "")).strip()
+    zone = str(device.get("zone", "ROOM_ENVELOPE")).strip().upper()
+    leds = max(1, min(490, int(device.get("led_count") or 60)))
+    fade_ms = int(profile.get("transition_ms", 1200))
+    rgb_start, rgb_end, bri_pct = resolve_zone_colors(profile, zone)
+
+    if proto == "lifx_udp":
+        if zone == "ROOM_ENVELOPE":
+            hsbk_u16 = profile["lifx_lan_u16"]
+        else:
+            r, g, b = rgb_start
+            h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+            hsbk_u16 = [int(h * 65535) & 0xFFFF, int(s * 65535), int(v * 65535), 3500]
+        return send_lifx_lan_hsbk(hsbk_u16, duration_ms=fade_ms, target_ip=target or "255.255.255.255")
+
+    if proto == "openrgb_tcp":
+        host, _, port_s = target.partition(":")
+        port = int(port_s) if port_s.isdigit() else OPENRGB_DEFAULT_PORT
+        return push_openrgb_color(rgb_start, host=host or "127.0.0.1", port=port, led_fill_count=leds)
+
+    if proto == "wled_udp":
+        host, _, port_s = target.partition(":")
+        port = int(port_s) if port_s.isdigit() else WLED_UDP_PORT
+        return send_wled_udp(host, rgb_start, rgb_end, led_count=leds, port=port)
+
+    if proto == "magichome_tcp":
+        host, _, port_s = target.partition(":")
+        port = int(port_s) if port_s.isdigit() else MAGICHOME_TCP_PORT
+        return send_magichome_tcp(host, rgb_start, port=port)
+
+    if proto == "usb_adalight":
+        return send_usb_adalight(target, rgb_start, rgb_end, led_count=leds)
+
+    if proto == "wiz_udp":
+        return send_wiz_udp(target, rgb_start, dimming_pct=bri_pct)
+
+    if proto == "govee_udp":
+        return send_govee_udp(target, rgb_start, brightness_pct=bri_pct)
+
+    if proto == "yeelight_tcp":
+        return send_yeelight_tcp(target, rgb_start, brightness_pct=bri_pct, duration_ms=fade_ms)
+
+    if proto == "ha_webhook":
+        url_part, _, entity_part = target.partition("|")
+        return send_home_assistant_bridge(
+            url_part, rgb_start, brightness_pct=bri_pct, duration_ms=fade_ms,
+            state_key=state_key, bearer_token=bridge_auth_token, entity_id=(entity_part.strip() or "all"),
+        )
+
+    return False, f"Unknown protocol '{proto}'"
+
+
+class AetherDirectHardwareActuator:
+    """
+    Single-Flight Latest-Wins Coalescing Swarm Coordinator (Anti-Lockup Architecture).
+    Guarantees:
+      1. Zero UDP/TCP packet storms even if the user scrubs 100 timecodes/sec in the UI:
+         intermediate stale frames are coalesced so only the LATEST scene state transmits.
+      2. Zero thread pileups: at most ONE active drain loop runs at a time, enforcing a
+         100ms minimum hardware-breath cadence between consecutive swarm dispatches.
+      3. Zero daemon port collisions: uses ephemeral OS client ports only (never binds 9877).
+    """
+
+    MIN_DISPATCH_CADENCE_SEC = 0.10
+
+    def __init__(
+        self,
+        lifx_target_ip: str = "255.255.255.255",
+        enable_rainmeter_bang: bool = False,
+        fleet: list[dict[str, Any]] | None = None,
+        bridge_auth_token: str = "",
+    ) -> None:
+        self.lifx_target_ip = lifx_target_ip
+        self.enable_rainmeter_bang = enable_rainmeter_bang
+        self.bridge_auth_token = bridge_auth_token
+        self.fleet: list[dict[str, Any]] = list(fleet) if fleet else default_lighting_fleet(lifx_target_ip)
+        self._last_dispatched_state: str | None = None
+        self._pending_job: tuple[str, dict[str, Any], bool] | None = None
+        self._worker_running: bool = False
+        self._last_fanout_ts: float = 0.0
+        self._lock = threading.Lock()
+        self.last_telemetry: str = f"Swarm Ready ({len(self.fleet)} targets • Anti-Flood Guard ON)"
+
+    def update_fleet(self, new_fleet: list[dict[str, Any]], bridge_auth_token: str = "") -> None:
+        with self._lock:
+            self.fleet = list(new_fleet) if new_fleet else default_lighting_fleet(self.lifx_target_ip)
+            self.bridge_auth_token = bridge_auth_token
+            self._last_dispatched_state = None
+            active_cnt = sum(1 for d in self.fleet if d.get("enabled", True))
+            self.last_telemetry = f"Swarm Updated ({active_cnt}/{len(self.fleet)} strips/lights armed)"
+
+    def dispatch_profile_async(self, state_key: str, profile: dict[str, Any], force: bool = False) -> None:
+        with self._lock:
+            if not force and state_key == self._last_dispatched_state and self._pending_job is None:
+                return
+            # Overwrite any queued intermediate frame ("Latest-Wins" coalescing)
+            self._pending_job = (state_key, profile, force)
+            if self._worker_running:
+                return
+            self._worker_running = True
+
+        threading.Thread(target=self._drain_loop, daemon=True).start()
+
+    def _drain_loop(self) -> None:
+        while True:
+            with self._lock:
+                job = self._pending_job
+                self._pending_job = None
+                if job is None:
+                    self._worker_running = False
+                    return
+                state_key, profile, force = job
+                if not force and state_key == self._last_dispatched_state:
+                    continue
+                self._last_dispatched_state = state_key
+                snapshot_fleet = list(self.fleet)
+                token = self.bridge_auth_token
+                elapsed = time.monotonic() - self._last_fanout_ts
+
+            if elapsed < self.MIN_DISPATCH_CADENCE_SEC:
+                time.sleep(self.MIN_DISPATCH_CADENCE_SEC - elapsed)
+                # Re-check if a newer scrub arrived while sleeping!
+                with self._lock:
+                    if self._pending_job is not None:
+                        continue
+
+            results: list[str] = []
+            threads: list[threading.Thread] = []
+            res_lock = threading.Lock()
+
+            def _run_one(dev: dict[str, Any], sk: str = state_key, pr: dict[str, Any] = profile) -> None:
+                ok, msg = dispatch_single_device(dev, sk, pr, bridge_auth_token=token)
+                if ok or "offline" not in msg:
+                    with res_lock:
+                        results.append(msg)
+
+            for dev in snapshot_fleet:
+                if not dev.get("enabled", True):
+                    continue
+                t = threading.Thread(target=_run_one, args=(dev,), daemon=True)
+                threads.append(t)
+                t.start()
+
+            for t in threads:
+                t.join(timeout=0.85)
+
+            if self.enable_rainmeter_bang:
+                ok_rm, rm_msg = trigger_rainmeter_refresh()
+                if ok_rm:
+                    results.append(rm_msg)
+
+            with self._lock:
+                self._last_fanout_ts = time.monotonic()
+                self.last_telemetry = "  |  ".join(results[:5]) if results else "Swarm idle (0 active targets)"

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 280" width="100%">
+  <rect width="1100" height="280" rx="16" fill="#0A0E15" stroke="#263042" stroke-width="2"/>
+  <text x="48" y="46" fill="#38FF7A" font-family="Consolas, monospace" font-size="13" font-weight="bold" letter-spacing="2">AETHER CINEMA STUDIO v1.4.1  •  ANTI-LOCKUP MULTI-STRIP SWARM &amp; SRT TELEMETRY</text>
+  <text x="46" y="116" fill="#F5F7FA" font-family="Segoe UI, sans-serif" font-size="50" font-weight="700">Aether Cinema Studio</text>
+  <text x="48" y="166" fill="#9AA5B8" font-family="Segoe UI, sans-serif" font-size="18">Drive unlimited cheap RGB strips (WLED, MagicHome, USB Adalight), smart lights (LIFX, Govee, WiZ,</text>
+  <text x="48" y="192" fill="#9AA5B8" font-family="Segoe UI, sans-serif" font-size="18">Yeelight, Home Assistant), Legion Go 2 RGB, &amp; Rainmeter HUDs from plain .SRT files — zero pip installs.</text>
+  <text x="48" y="242" fill="#00D8FF" font-family="Consolas, monospace" font-size="13" font-weight="bold">⚡ 9 PROTOCOLS (12Hz FIRMWARE-SAFE)   •   🛡 RAM QUARANTINE + DPAPI VAULT   •   🎨 ANY-AI COLORIST</text>
+</svg>

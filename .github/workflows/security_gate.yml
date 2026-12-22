@@ -1,0 +1,12 @@
+name: Aether Security & Firmware Gate
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python aether_secret_vault.py --scan
+      - run: python install_aether_cinema.py --selftest-only

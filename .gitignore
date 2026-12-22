@@ -1,0 +1,14 @@
+*.local.json
+aether_api_keys.local.json
+vault.dpapi.json
+.env
+.env.*
+active_srt.txt
+abyss_state.json
+abyss_cue_bridge.inc
+aether_manifest.json
+subtitles_clean/
+cues/
+__pycache__/
+*.py[cod]
+*.tmp
