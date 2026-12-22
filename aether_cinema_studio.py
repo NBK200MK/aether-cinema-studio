@@ -1316,12 +1316,9 @@ def main(argv: list[str] | None = None) -> int:
     root.mainloop()
     return 0
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-
 # === BEGIN AETHER STUDIO OP SPELL UI v1.4.2 ===
 def _install_op_spell_ui():
+    import json as _json
     import tkinter as _tk
     import aether_cue_compiler as _acc
     if getattr(AetherCinemaApp, "_op_spell_v142", False):
@@ -1349,12 +1346,10 @@ def _install_op_spell_ui():
         if copy_btn is not None:
             parent = copy_btn.master
             box = _tk.Frame(parent, bg="#0D141F", highlightbackground="#00D8FF", highlightthickness=1, padx=8, pady=6)
-            lbl = _tk.Label(
-                box,
-                text="🎬 TARGET FILM / SHOW (TYPE ANY TITLE OR LOAD .SRT):",
+            _tk.Label(
+                box, text="TARGET FILM / SHOW (TYPE ANY TITLE OR LOAD .SRT):",
                 bg="#0D141F", fg="#00D8FF", font=("Segoe UI", 8, "bold"), anchor="w",
-            )
-            lbl.pack(fill="x")
+            ).pack(fill="x")
             row_in = _tk.Frame(box, bg="#0D141F")
             row_in.pack(fill="x", pady=(3, 2))
             ent_movie = _tk.Entry(
@@ -1363,7 +1358,7 @@ def _install_op_spell_ui():
             )
             ent_movie.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 4))
             _tk.Button(
-                row_in, text="✕", command=lambda: (self.op_movie_var.set(""), self.op_vibe_var.set(""), ent_movie.focus_set()),
+                row_in, text="X", command=lambda: (self.op_movie_var.set(""), self.op_vibe_var.set(""), ent_movie.focus_set()),
                 bg="#1C2433", fg="#9AA5B8", relief="flat", padx=6, cursor="hand2",
             ).pack(side="right")
 
@@ -1392,10 +1387,9 @@ def _install_op_spell_ui():
                     relief="flat", font=("Consolas", 7, "bold"), padx=5, pady=1, cursor="hand2",
                 ).pack(side="left", padx=(0, 3))
 
-            mgr = copy_btn.winfo_manager()
-            if mgr == "pack":
+            if copy_btn.winfo_manager() == "pack":
                 box.pack(fill="x", pady=(4, 6), before=copy_btn)
-            elif mgr == "grid":
+            elif copy_btn.winfo_manager() == "grid":
                 gi = copy_btn.grid_info()
                 box.grid(row=max(0, int(gi.get("row", 1))), column=int(gi.get("column", 0)), sticky="ew", pady=(4, 6))
 
@@ -1410,10 +1404,10 @@ def _install_op_spell_ui():
                 target_lbl = typed or man.get("movie_title") or "Selected Film"
                 if hasattr(self, "status_var"):
                     if not typed and "demo" in str(man.get("movie_title", "")).lower():
-                        self.status_var.set("Copied OP Spell (Demo) — TIP: Type ANY movie in the Cyan box above & click again!")
+                        self.status_var.set("Copied OP Spell (Demo) - TIP: Type ANY movie in the Cyan box above & click again!")
                         ent_movie.focus_set()
                     else:
-                        self.status_var.set(f"⚡ Copied OP Cinematographer Spell for '{target_lbl}'! Paste into Grok/Claude/ChatGPT/Gemini.")
+                        self.status_var.set(f"Copied OP Cinematographer Spell for '{target_lbl}'! Paste into any AI.")
 
             copy_btn.configure(command=_on_copy_op_spell)
 
@@ -1424,7 +1418,7 @@ def _install_op_spell_ui():
                     raw = self.root.clipboard_get()
                     clean_states = _acc.extract_ai_palette_json(raw)
                     self.root.clipboard_clear()
-                    self.root.clipboard_append(json.dumps(clean_states))
+                    self.root.clipboard_append(_json.dumps(clean_states))
                     self.root.update()
                     typed = self.op_movie_var.get().strip()
                     if typed and getattr(self, "manifest", None):
@@ -1435,7 +1429,6 @@ def _install_op_spell_ui():
                     self.root.tk.call(_orig_paste_cmd)
             paste_btn.configure(command=_on_paste_op_palette)
 
-        # Auto-sync movie entry box whenever user loads a real non-demo .SRT!
         def _poll_manifest_title():
             try:
                 man = getattr(self, "manifest", None) or {}
@@ -1454,3 +1447,8 @@ def _install_op_spell_ui():
 
 _install_op_spell_ui()
 # === END AETHER STUDIO OP SPELL UI v1.4.2 ===
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
