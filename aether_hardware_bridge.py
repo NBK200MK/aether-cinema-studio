@@ -1277,10 +1277,7 @@ import struct as _dlx_struct
 import threading as _dlx_th
 import time as _dlx_time
 
-_DLX_LOCK = _dlx_th.Lock()
 _DLX_SEQ = 0
-_DLX_LAST_TS = 0.0
-_DLX_LAST_SIG = None
 _DLX_LOCAL_IP = None
 _DLX_SUBNET_BCAST = None
 
@@ -1325,35 +1322,11 @@ def build_lifx_setcolor_49b(hue_deg: int, sat_pct: int, bri_pct: int, kelvin: in
     return hdr + pay
 
 
-def dispatch_live_cinema_frame(
-    lifx_hsbk: list | tuple,
-    pri_hex: str,
-    sec_hex: str,
-    stk_hex: str,
-    fade_ms: int = 450,
-    force: bool = False,
-) -> dict:
-    '''Guaranteed 11Hz-coalesced direct hardware transmitter for LIFX Wi-Fi subnet + Go 2 HID sticks + LampArray.'''
-    global _DLX_SEQ, _DLX_LAST_TS, _DLX_LAST_SIG
-    h = int(lifx_hsbk[0]) if len(lifx_hsbk) > 0 else 204
-    s = int(lifx_hsbk[1]) if len(lifx_hsbk) > 1 else 85
-    b = int(lifx_hsbk[2]) if len(lifx_hsbk) > 2 else 18
-    k = int(lifx_hsbk[3]) if len(lifx_hsbk) > 3 else 3500
-    sig = (h, s, b, k, str(pri_hex), str(stk_hex))
+def _tx_hardware_sync(h: int, s: int, b: int, k: int, pri_hex: str, stk_hex: str, fade_ms: int) -> dict:
+    global _DLX_SEQ
+    _DLX_SEQ = (_DLX_SEQ + 1) & 0xFF
+    seq = _DLX_SEQ
 
-    with _DLX_LOCK:
-        now = _dlx_time.monotonic()
-        if not force and sig == _DLX_LAST_SIG and (now - _DLX_LAST_TS) < 2.0:
-            return {"skipped": True}
-        wait_s = 0.090 - (now - _DLX_LAST_TS)
-        if 0.0 < wait_s <= 0.090:
-            _dlx_time.sleep(wait_s)
-        _DLX_SEQ = (_DLX_SEQ + 1) & 0xFF
-        seq = _DLX_SEQ
-        _DLX_LAST_SIG = sig
-        _DLX_LAST_TS = _dlx_time.monotonic()
-
-    # 1. Native Go 2 Direct HID Thumbstick Rings (always fires, even if OpenRGB is OFF!)
     sr, sg, sb = _hex_rgb(stk_hex, _hex_rgb(pri_hex))
     go2_ok = False
     if "_GO2_HID_SINGLETON" in globals():
@@ -1362,11 +1335,9 @@ def dispatch_live_cinema_frame(
         except Exception:
             go2_ok = False
 
-    # 2. LIFX 49-byte SetColor bound directly to active Wi-Fi interface subnet broadcast + global broadcast
     lifx_ok = False
     pkt = build_lifx_setcolor_49b(h, s, b, k, fade_ms=fade_ms, seq=seq)
     lip, sbcast = _get_wifi_lan_endpoints()
-    targets = {sbcast, "255.255.255.255"}
     try:
         usock = _dlx_sock.socket(_dlx_sock.AF_INET, _dlx_sock.SOCK_DGRAM)
         usock.setsockopt(_dlx_sock.SOL_SOCKET, _dlx_sock.SO_BROADCAST, 1)
@@ -1375,7 +1346,7 @@ def dispatch_live_cinema_frame(
                 usock.bind((lip, 0))
             except Exception:
                 pass
-        for tgt in targets:
+        for tgt in {sbcast, "255.255.255.255"}:
             try:
                 usock.sendto(pkt, (tgt, 56700))
                 lifx_ok = True
@@ -1385,12 +1356,72 @@ def dispatch_live_cinema_frame(
     except Exception:
         pass
 
-    # 3. Local LampArray :9881 tap
     if "forward_gibson_lamparray_udp" in globals():
         try:
             forward_gibson_lamparray_udp((sr, sg, sb))
         except Exception:
             pass
-
     return {"lifx_ok": lifx_ok, "go2_ok": go2_ok, "subnet": sbcast}
+
+
+class _AsyncCinemaTransmitter:
+    '''Dedicated single-flight background thread: NEVER blocks or sleeps on the Tkinter GUI thread!'''
+
+    def __init__(self):
+        self._cond = _dlx_th.Condition()
+        self._pending = None
+        self._last_sig = None
+        self._last_tx = 0.0
+        self._worker = _dlx_th.Thread(target=self._loop, name="AetherAsyncHW", daemon=True)
+        self._worker.start()
+
+    def enqueue(self, hsbk: list | tuple, pri_hex: str, sec_hex: str, stk_hex: str, fade_ms: int = 450, force: bool = False) -> None:
+        h = int(hsbk[0]) if len(hsbk) > 0 else 204
+        s = int(hsbk[1]) if len(hsbk) > 1 else 85
+        b = int(hsbk[2]) if len(hsbk) > 2 else 18
+        k = int(hsbk[3]) if len(hsbk) > 3 else 3500
+        sig = (h, s, b, k, str(pri_hex), str(stk_hex))
+        with self._cond:
+            now = _dlx_time.monotonic()
+            if not force and sig == self._last_sig and (now - self._last_tx) < 2.4:
+                return
+            self._pending = (h, s, b, k, str(pri_hex), str(stk_hex), int(fade_ms), sig)
+            self._cond.notify()
+
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None:
+                    self._cond.wait()
+                item = self._pending
+                self._pending = None
+            wait_s = 0.095 - (_dlx_time.monotonic() - self._last_tx)
+            if 0.0 < wait_s <= 0.095:
+                _dlx_time.sleep(wait_s)
+            h, s, b, k, pri_hex, stk_hex, fade_ms, sig = item
+            _tx_hardware_sync(h, s, b, k, pri_hex, stk_hex, fade_ms)
+            self._last_sig = sig
+            self._last_tx = _dlx_time.monotonic()
+
+
+_ASYNC_TX = _AsyncCinemaTransmitter()
+
+
+def dispatch_live_cinema_frame(
+    lifx_hsbk: list | tuple,
+    pri_hex: str,
+    sec_hex: str,
+    stk_hex: str,
+    fade_ms: int = 450,
+    force: bool = False,
+    sync_wait: bool = False,
+) -> dict:
+    if sync_wait:
+        h = int(lifx_hsbk[0]) if len(lifx_hsbk) > 0 else 204
+        s = int(lifx_hsbk[1]) if len(lifx_hsbk) > 1 else 85
+        b = int(lifx_hsbk[2]) if len(lifx_hsbk) > 2 else 18
+        k = int(lifx_hsbk[3]) if len(lifx_hsbk) > 3 else 3500
+        return _tx_hardware_sync(h, s, b, k, str(pri_hex), str(stk_hex), int(fade_ms))
+    _ASYNC_TX.enqueue(lifx_hsbk, pri_hex, sec_hex, stk_hex, fade_ms=fade_ms, force=force)
+    return {"queued": True}
 # === END AETHER DIRECT LIVE DISPATCH v1.7.1 ===

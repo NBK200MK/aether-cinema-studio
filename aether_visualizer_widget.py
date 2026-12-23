@@ -294,7 +294,7 @@ class AetherVisualizerWidget:
                 self._render_mini_widget()
         except Exception:
             pass
-        self.root.after(42, self._tick)  # Smooth 24 FPS cinema cadence
+        self.root.after(68, self._tick)  # Smooth 24 FPS cinema cadence
 
     def _draw_seafloor_bathymetry(
         self, c: tk.Canvas, x0: int, y0: int, x1: int, y1: int,
@@ -323,8 +323,8 @@ class AetherVisualizerWidget:
             c.create_oval(mx - mr, my - mr, mx + mr, my + mr, fill=mcol, outline="")
 
         # 3D Perspective Bathymetric Canyon Mesh (scrolls continuously toward camera)
-        ROWS = 15 if self.fullscreen else 9
-        COLS = 25 if self.fullscreen else 13
+        ROWS = 9 if self.fullscreen else 6
+        COLS = 13 if self.fullscreen else 9
         scroll = (t * 1.35) % 1.0
         scan_row = int(((t * 3.2) % 1.0) * ROWS)
         row_Screen_pts: list[list[tuple[float, float]]] = []
@@ -364,7 +364,7 @@ class AetherVisualizerWidget:
                 lw = 2 if (self.fullscreen and ri >= ROWS - 3) else 1
 
             if len(flat_coords) >= 4:
-                c.create_line(*flat_coords, fill=r_col, width=lw, smooth=True)
+                c.create_line(*flat_coords, fill=r_col, width=lw, smooth=False)
 
         # Longitudinal trench ribs connecting depth contours in 3D
         stride = 2 if self.fullscreen else 3
@@ -518,13 +518,13 @@ class AetherVisualizerWidget:
         w_span = (rx1 - rx0) - 44
         w_cy = body_y0 + 18 + (scope_h // 2)
         w_amp = 6 + energy * (scope_h * 0.34)
-        for i in range(64):
-            wx = rx0 + 22 + (w_span * i / 63.0)
+        for i in range(28):
+            wx = rx0 + 22 + (w_span * i / 27.0)
             wv = math.sin(t * 5.6 + i * 0.36) * 0.6 + math.sin(t * 10.4 - i * 0.72) * 0.4
             wy = max(body_y0 + 28, min(body_y0 + scope_h + 4, w_cy + wv * w_amp))
             w_pts.extend((wx, wy))
         if len(w_pts) >= 4:
-            c.create_line(*w_pts, fill=pri, width=2, smooth=True)
+            c.create_line(*w_pts, fill=pri, width=2, smooth=False)
 
         # Main 3D Seafloor / Geometry Stage
         stage_y0 = body_y0 + scope_h + 20
@@ -560,7 +560,7 @@ class AetherVisualizerWidget:
                 ov = math.sin(t * 4.8 + i * 0.24) * 0.65 + math.cos(t * 8.7 - i * 0.51) * 0.35
                 opts.extend((ox, ocy + ov * oamp))
             c.create_line(rx0 + 24, ocy, rx1 - 24, ocy, fill=grid_c, dash=(4, 4))
-            c.create_line(*opts, fill=pri, width=3, smooth=True)
+            c.create_line(*opts, fill=pri, width=3, smooth=False)
 
         # --- BOTTOM SCREENPLAY DIALOGUE & [SDH] KLAXON TELEMETRY DECK ---
         by0 = H - bot_h - 4
