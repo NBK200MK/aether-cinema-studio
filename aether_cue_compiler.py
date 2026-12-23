@@ -1275,27 +1275,29 @@ build_ai_colorist_prompt = build_op_colorist_spell
 import re as _ae_re
 
 _HAZARD_RE = _ae_re.compile(
-    r"\b(crane|breach|flood|flooding|alarm|klaxon|explosion|explode|evacuate|emergency|mayday|"
+    r"(\b(crane|breach|flood|flooding|alarm|klaxon|siren|explosion|explode|evacuate|emergency|mayday|"
     r"bulkhead|seal it|hatch|losing power|hull|impact|crash|crashing|dragging|umbilical|coming down|"
-    r"going down|get out|watch out|look out|hold on|hang on|brace|fire|leak|leaking|drown|pressure|"
-    r"compartment|benthic|topside|hurricane|storm|warning|critical|alert|danger|overload|die|dead)\b",
+    r"going down|get out|watch out|look out|hold on|hang on|grab on|brace|fire|put that out|battery room|"
+    r"leak|leaking|drown|drowning|pressure|compartment|topside|hurricane|warning|critical|alert|danger|"
+    r"overload|jammed|trapped|collaps|rumbl|groan|screech|shatter|smash)\b|"
+    r"oh,?\s*shit|holy\s*shit|oh,?\s*my\s*god|(?:oh,?\s*)?no,\s*no,\s*no|jesus!|help!|run!)",
     _ae_re.IGNORECASE,
 )
 _TACTICAL_RE = _ae_re.compile(
-    r"\b(rig|sub|submersible|cab|cable|winch|sonar|radar|ping|depth|trench|edge|drop|dropping|"
-    r"wind|knots|waves|move|hurry|fast|now|quick|cut|disconnect|power|generator|console|helm)\b",
+    r"(\b(rig|sub|submersible|cab|cable|winch|sonar|radar|ping|depth|trench|edge|drop|dropping|"
+    r"wind|knots|waves|move|hurry|let's go|lets go|fast|quick|cut|disconnect|power|generator|console|helm)\b)",
     _ae_re.IGNORECASE,
 )
 _BIOLUM_RE = _ae_re.compile(
     r"\b(glow|glowing|violet|purple|biolum|tentacle|pseudopod|water column|window|beautiful|"
-    r"angel|alien|nti|mothership|ark|light|shimmer|miracle|breathe|liquid)\b",
+    r"angel|alien|nti|mothership|ark|shimmer|miracle|liquid|touching)\b",
     _ae_re.IGNORECASE,
 )
 
-_STATE_DEFAULTS_V171 = {
+_STATE_DEFAULTS_V172 = {
     "HULL_HAZARD": {
         "hud_header": "DEEP CORE // CRANE IMPACT ALERT",
-        "lifx_hsbk": [6, 98, 45, 2400],
+        "lifx_hsbk": [6, 98, 46, 2400],
         "phosphor_primary": "#FF1E1E",
         "phosphor_secondary": "#FF7B00",
         "stick_rgb": "#FF1100",
@@ -1303,11 +1305,11 @@ _STATE_DEFAULTS_V171 = {
     },
     "TACTICAL_SUBMERSIBLE": {
         "hud_header": "BENTHIC // UMBILICAL STRAIN",
-        "lifx_hsbk": [24, 94, 33, 2700],
+        "lifx_hsbk": [24, 94, 34, 2700],
         "phosphor_primary": "#FF6A00",
         "phosphor_secondary": "#FFB000",
         "stick_rgb": "#FF4500",
-        "fade_ms": 480,
+        "fade_ms": 420,
     },
     "BIOLUM_CONTACT": {
         "hud_header": "NTI // BIOLUMINESCENT CONTACT",
@@ -1315,52 +1317,77 @@ _STATE_DEFAULTS_V171 = {
         "phosphor_primary": "#E040FB",
         "phosphor_secondary": "#00E5FF",
         "stick_rgb": "#E040FB",
-        "fade_ms": 900,
+        "fade_ms": 850,
     },
 }
 
 
 def escalate_manifest_dramatic_cues(manifest: dict | None) -> dict:
-    '''Upgrades plain non-SDH movie .SRT manifests so action/crash sequences (like The Abyss 00:43:55
-    crane crash) escalate to Amber/Red Alert and bridge short SFX gaps without dropping back to blue!
-    '''
     if not isinstance(manifest, dict):
         return {}
     cues = manifest.get("cues") or manifest.get("timeline") or manifest.get("scenes") or []
     if not isinstance(cues, list) or not cues:
         return manifest
 
+    # Pull raw SRT dialogue lines onto coarse scene blocks if manifest cues don't carry full text
+    raw_srt = globals().get("LAST_RAW_SRT_CUES") or []
+
     states_map = manifest.setdefault("states", {})
-    for k, v in _STATE_DEFAULTS_V171.items():
+    for k, v in _STATE_DEFAULTS_V172.items():
         states_map.setdefault(k, dict(v))
 
     def _apply_st(cue_dict: dict, st_key: str) -> None:
-        prof = states_map.get(st_key) or _STATE_DEFAULTS_V171[st_key]
+        prof = states_map.get(st_key) or _STATE_DEFAULTS_V172[st_key]
         cue_dict["state"] = st_key
         cue_dict["archetype"] = st_key
         cue_dict["hud_header"] = prof.get("hud_header", st_key)
-        cue_dict["lifx_hsbk"] = list(prof.get("lifx_hsbk", [8, 96, 44, 2400]))
+        cue_dict["lifx_hsbk"] = list(prof.get("lifx_hsbk", [6, 98, 46, 2400]))
         cue_dict["phosphor_primary"] = prof.get("phosphor_primary", "#FF1E1E")
         cue_dict["phosphor_secondary"] = prof.get("phosphor_secondary", "#FF7B00")
         cue_dict["stick_rgb"] = prof.get("stick_rgb", "#FF1100")
-        cue_dict["fade_ms"] = prof.get("fade_ms", 300)
+        cue_dict["fade_ms"] = prof.get("fade_ms", 240)
 
+    texts = []
     for c in cues:
         if not isinstance(c, dict):
+            texts.append("")
             continue
-        cur_st = str(c.get("state") or c.get("archetype") or "ABYSSAL_ISOLATION").upper()
+        st_s = float(c.get("start_sec", c.get("start", 0.0)) or 0.0)
+        en_s = float(c.get("end_sec", c.get("end", st_s + 4.0)) or (st_s + 4.0))
         txt = " ".join(str(c.get(k) or "") for k in ("text", "sample_text", "dialogue")).strip()
+        if raw_srt:
+            extra = [rc["text"] for rc in raw_srt if (rc["end_sec"] >= st_s - 0.5 and rc["start_sec"] <= en_s + 0.5)]
+            if extra:
+                txt = (txt + " " + " ".join(extra)).strip()
+        texts.append(txt)
+
+    for idx, c in enumerate(cues):
+        if not isinstance(c, dict):
+            continue
+        txt = texts[idx]
         if not txt:
             continue
-        shout = (txt.count("!") >= 2) or (len(txt) >= 8 and txt.isupper())
-        if _HAZARD_RE.search(txt) or (shout and _TACTICAL_RE.search(txt)):
+        cur_st = str(c.get("state") or c.get("archetype") or "ABYSSAL_ISOLATION").upper()
+        exclam = "!" in txt
+        # Rapid-fire shouting cluster: this line + neighbor within 8s both have '!'
+        cluster_shout = False
+        if exclam:
+            st_s = float(c.get("start_sec", c.get("start", 0.0)) or 0.0)
+            for n_idx in (idx - 1, idx + 1):
+                if 0 <= n_idx < len(cues) and "!" in texts[n_idx]:
+                    n_st = float(cues[n_idx].get("start_sec", cues[n_idx].get("start", 0.0)) or 0.0)
+                    if abs(n_st - st_s) <= 10.0:
+                        cluster_shout = True
+                        break
+
+        if _HAZARD_RE.search(txt) or (cluster_shout and len(txt) <= 45):
             _apply_st(c, "HULL_HAZARD")
         elif _BIOLUM_RE.search(txt) and cur_st in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY"):
             _apply_st(c, "BIOLUM_CONTACT")
-        elif (_TACTICAL_RE.search(txt) or shout) and cur_st in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY"):
+        elif (_TACTICAL_RE.search(txt) or exclam) and cur_st in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY"):
             _apply_st(c, "TACTICAL_SUBMERSIBLE")
 
-    # Bridge short unsubtitled SFX crash gaps (<22s) so lights stay in Red Alert / Amber while the crane crashes!
+    # Bridge crash/action gaps (<24s) so SFX impact shots between dialogue lines stay in Red Alert!
     for idx in range(len(cues) - 1):
         c_cur = cues[idx]
         c_nxt = cues[idx + 1]
@@ -1370,12 +1397,11 @@ def escalate_manifest_dramatic_cues(manifest: dict | None) -> dict:
         st_nxt = str(c_nxt.get("state") or c_nxt.get("archetype") or "")
         en_cur = float(c_cur.get("end_sec", c_cur.get("end", 0.0)) or 0.0)
         st_next_t = float(c_nxt.get("start_sec", c_nxt.get("start", en_cur)) or en_cur)
-        if st_cur in ("HULL_HAZARD", "TACTICAL_SUBMERSIBLE") and 0.0 < (st_next_t - en_cur) <= 22.0:
+        if st_cur in ("HULL_HAZARD", "TACTICAL_SUBMERSIBLE") and 0.0 < (st_next_t - en_cur) <= 24.0:
             c_cur["end_sec"] = st_next_t
             if "end" in c_cur:
                 c_cur["end"] = st_next_t
-            # Momentum carry: single calm line sandwiched inside an active crash cluster inherits Tactical Amber
-            if idx + 2 < len(cues) and st_nxt == "ABYSSAL_ISOLATION":
+            if idx + 2 < len(cues) and st_nxt in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY"):
                 st_after = str(cues[idx + 2].get("state") or cues[idx + 2].get("archetype") or "")
                 if st_after in ("HULL_HAZARD", "TACTICAL_SUBMERSIBLE"):
                     _apply_st(c_nxt, "HULL_HAZARD" if st_cur == "HULL_HAZARD" else "TACTICAL_SUBMERSIBLE")

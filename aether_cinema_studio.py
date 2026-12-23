@@ -1385,7 +1385,7 @@ def _install_op_spell_ui():
         self._closing_studio = False
         self.op_movie_var = _tk.StringVar(value="")
         self.op_vibe_var = _tk.StringVar(value="")
-        self.prime_sync_var = _tk.StringVar(value="00:43:55")
+        self.prime_sync_var = _tk.StringVar(value="00:44:10")
         self.mic_hud_var = _tk.StringVar(value="Mic Ear: Indexing .SRT dialogue...")
         self.viz_mode_var = _tk.StringVar(value="FULLSCREEN_DECK")
         self._viz_manual_preview = False
@@ -1616,10 +1616,20 @@ def _install_op_spell_ui():
 
             dlg = str(active_c.get("text") or active_c.get("sample_text") or active_c.get("dialogue") or "")
             raw_list = getattr(_acc, "LAST_RAW_SRT_CUES", None) or []
+            recent_raw = []
             for rc in raw_list:
-                if rc["start_sec"] <= cur_sec <= (rc["end_sec"] + 1.2):
+                if rc["start_sec"] <= cur_sec <= (rc["end_sec"] + 1.5):
                     dlg = rc["text"]
-                    break
+                if (cur_sec - 9.0) <= rc["start_sec"] <= (cur_sec + 0.4):
+                    recent_raw.append(rc["text"])
+            if recent_raw and hasattr(_acc, "_HAZARD_RE"):
+                joined_recent = " ".join(recent_raw)
+                if _acc._HAZARD_RE.search(joined_recent) or joined_recent.count("!") >= 2:
+                    state_id = "HULL_HAZARD"
+                elif state_id in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY") and _acc._BIOLUM_RE.search(joined_recent):
+                    state_id = "BIOLUM_CONTACT"
+                elif state_id in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY") and (_acc._TACTICAL_RE.search(joined_recent) or "!" in joined_recent):
+                    state_id = "TACTICAL_SUBMERSIBLE" 
                     
             sdh = _aas.extract_sdh_tags(dlg)
             if state_id == "HULL_HAZARD" and not sdh:
