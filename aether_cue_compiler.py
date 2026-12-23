@@ -1230,6 +1230,35 @@ def build_op_colorist_spell(
 build_ai_colorist_prompt = build_op_colorist_spell
 # === END AETHER OP SPELL v1.4.2 ===
 
+# === BEGIN AETHER RAW SRT TAP v1.5.1 ===
+import aether_acoustic_sync as _aas_tap
+
+LAST_RAW_SRT_CUES: list[dict] = []
+LAST_RAW_SRT_SIG: str = ""
+
+
+def _tap_capture_srt_args(args, kwargs) -> None:
+    global LAST_RAW_SRT_CUES, LAST_RAW_SRT_SIG
+    for val in list(args) + list(kwargs.values()):
+        if isinstance(val, str) and "-->" in val and len(val) > 40:
+            cues = _aas_tap.parse_raw_srt_cues(val)
+            if cues:
+                LAST_RAW_SRT_CUES = cues
+                LAST_RAW_SRT_SIG = f"{len(cues)}:{cues[0]['start_sec']}:{cues[-1]['end_sec']}"
+                break
+
+
+for _fn_name, _fn_obj in list(globals().items()):
+    if callable(_fn_obj) and not _fn_name.startswith("_") and getattr(_fn_obj, "__module__", "") == __name__:
+        if any(k in _fn_name.lower() for k in ("compile", "parse", "srt", "manifest")):
+            def _make_wrapper(_orig):
+                def _wrapped(*a, **kw):
+                    _tap_capture_srt_args(a, kw)
+                    return _orig(*a, **kw)
+                return _wrapped
+            globals()[_fn_name] = _make_wrapper(_fn_obj)
+# === END AETHER RAW SRT TAP v1.5.1 ===
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
