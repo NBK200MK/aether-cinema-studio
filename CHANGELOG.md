@@ -1,0 +1,25 @@
+﻿# Changelog
+
+All notable changes to **Aether Cinema Studio** will be documented in this file.
+
+## [1.4.2] - 2026-12-22
+
+### Added
+- **Universal Any-Movie OP Master Cinematographer Bridge:** Inline `TARGET FILM / SHOW` + optional DOP/film-stock vibe bar directly inside Studio, auto-cleaning release filenames and generating ASC / Company-3 dark-room colorist prompts for any film, anime, series, or game
+- **Community & Repo Polish Suite:** Added Mermaid architecture diagram, live GUI/Swarm/HUD visual previews, FAQ, Roadmap, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and structured GitHub Issue Templates
+
+### Fixed
+- Resolved divider string literal typo in `aether_cue_compiler.py` and hoisted Studio UI hook initialization above `__main__` so GitHub Actions CI passes 8/8 checks cleanly
+
+## [1.4.1] - 2026-12-22
+
+### Added
+- Initial public open-source release
+- **9 Native Protocols (Pure Python Stdlib):** WLED (`:21324` DRGB gradients), MagicHome (`:5577`), USB Adalight (`Win32 COM`), OpenRGB (`:6742`), LIFX (`:56700`), WiZ (`:38899`), Govee LAN (`:4003`), Yeelight (`:55443`), and Home Assistant Webhooks/REST
+- **12 Hz Anti-Lockup Coalescer:** Single-flight latest-wins queue + 85ms token-bucket pacing with rolling `uint8` sequences to protect Wi-Fi bulb microcontrollers during rapid timeline scrubbing
+- **RAM-Only Subtitle Malware Quarantine:** In-memory screening against zip bombs, `MZ`/`.exe`/`.lnk` binaries, RTLO spoofing, ClickFix lures, DNS-rebinding SSRF, and Rainmeter `[!Bang]` injection
+- **Out-of-Repo Win32 DPAPI Secret Vault:** Hardware-encrypted token & LAN IP storage via `crypt32.dll` + pre-commit secret blocker
+- **Rainmeter Telemetry Bridge:** Atomic `abyss_state.json` + `abyss_cue_bridge.inc` output
+- **Lenovo Legion Go / Go 2 Support:** Direct thumbstick ring control via OpenRGB SDK with zero Legion Space bloatware
+- **Turnkey Two-Click Installer:** `Install_Aether_Cinema.bat` with 8/8 preflight verification and 1-Click *The Abyss* Demo Reel
+

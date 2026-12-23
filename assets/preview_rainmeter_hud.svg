@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 190" width="380" height="190">
+  <rect width="380" height="190" rx="10" fill="#070A0F" stroke="#263042" stroke-width="1.5"/>
+  <rect x="0" y="0" width="380" height="4" fill="#FF6A00"/>
+  <circle cx="20" cy="24" r="4.5" fill="#FF6A00"/>
+  <text x="33" y="28" fill="#FF6A00" font-family="Consolas,monospace" font-size="12" font-weight="bold">P31 PHOSPHOR // RAINMETER TELEMETRY</text>
+  <line x1="16" y1="44" x2="364" y2="44" stroke="#1B2432" stroke-width="1"/>
+  <text x="20" y="78" fill="#C9D1D9" font-family="Consolas,monospace" font-size="11.5">BUS  : abyss_cue_bridge.inc  [ATOMIC LOCK]</text>
+  <text x="20" y="104" fill="#C9D1D9" font-family="Consolas,monospace" font-size="11.5">HEAD : COFFEY // SUBMERSIBLE</text>
+  <text x="20" y="130" fill="#C9D1D9" font-family="Consolas,monospace" font-size="11.5">SDH  : [SONAR PINGING] [HULL CREAKING]</text>
+  <text x="20" y="156" fill="#C9D1D9" font-family="Consolas,monospace" font-size="11.5">HEX  : PRI #FF6A00  |  SEC #FFB000  | 1.4s</text>
+</svg>
