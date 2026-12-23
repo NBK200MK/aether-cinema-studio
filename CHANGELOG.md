@@ -2,6 +2,15 @@
 
 All notable changes to **Aether Cinema Studio** will be documented in this file.
 
+## [1.5.0] - 2026-12-23
+
+### Added
+- **Prime Video / Streaming Instant Sync Bar:** Search any spoken dialogue words or `HH:MM:SS` timestamp to snap the lighting clock + `-0.5s / +0.5s` micro-nudge buttons
+- **Cross-Platform Linux / SteamOS / macOS Support:** POSIX `termios` USB Adalight serial, Linux `/dev/hidraw*` Legion Go 2 thumbstick driver, and PBKDF2-HMAC-SHA256 `0600` POSIX vault fallback
+- **Zero-`pip` Live Audio Reactivity Fallback (`aether_audio_reactive.py`):** Native Win32 `winmm.dll` 16kHz PCM bass/transient envelope follower clamped inside `14%48%` brightness
+- **Spatial Wave Delay & Crossfade Curves:** `CINEMA_S_CURVE`, `CRT_PHOSPHOR_DECAY`, and `TACTICAL_SNAP` curves + front-to-rear room propagation delay
+- **Official Rainmeter HUD Package (`aether_rainmeter_skin.py`):** 1-click live Rainmeter skin installer & spec-compliant `AetherCinemaHUD_v1.5.0.rmskin` release package
+
 ## [1.4.3] - 2026-12-23
 
 ### Added

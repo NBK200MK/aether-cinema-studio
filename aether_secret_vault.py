@@ -517,6 +517,109 @@ def main(argv: list[str] | None = None) -> int:
     ap.print_help()
     return 0
 
+# === BEGIN AETHER CROSS-PLATFORM VAULT FALLBACK v1.5.0 ===
+import base64 as _xp_b64
+import getpass as _xp_gp
+import hashlib as _xp_hl
+import hmac as _xp_hm
+import json as _xp_js
+import os as _xp_os
+from pathlib import Path as _xp_Path
+import platform as _xp_pf
+import secrets as _xp_sec
+import sys as _xp_sys
+
+
+class PosixKeyringVault:
+    '''Cross-platform stdlib encrypted secret vault for Linux / SteamOS / macOS
+    when Win32 crypt32.dll DPAPI is unavailable. Enforces 0600 owner-only permissions
+    with PBKDF2-HMAC-SHA256 (200,000 rounds) + authenticated HMAC-SHA256 integrity tag.
+    '''
+
+    def __init__(self, vault_path: str | _xp_Path | None = None):
+        if vault_path:
+            self.path = _xp_Path(vault_path)
+        elif _xp_sys.platform == "darwin":
+            self.path = _xp_Path.home() / "Library" / "Application Support" / "AetherCinemaStudio" / "vault.posix.json"
+        else:
+            xdg = _xp_os.environ.get("XDG_CONFIG_HOME") or str(_xp_Path.home() / ".config")
+            self.path = _xp_Path(xdg) / "aether-cinema-studio" / "vault.posix.json"
+
+    @staticmethod
+    def _machine_secret() -> bytes:
+        mid = ""
+        for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                if _xp_Path(p).exists():
+                    mid = _xp_Path(p).read_text(encoding="utf-8").strip()
+                    break
+            except Exception:
+                pass
+        seed = f"{_xp_gp.getuser()}@{_xp_pf.node()}::{mid}::AetherVault_v150"
+        return seed.encode("utf-8")
+
+    @staticmethod
+    def _xor_stream(data: bytes, key: bytes, nonce: bytes) -> bytes:
+        out = bytearray(len(data))
+        blk_idx = 0
+        pos = 0
+        while pos < len(data):
+            ks = _xp_hl.sha256(key + nonce + blk_idx.to_bytes(4, "little")).digest()
+            chunk = min(32, len(data) - pos)
+            for i in range(chunk):
+                out[pos + i] = data[pos + i] ^ ks[i]
+            pos += chunk
+            blk_idx += 1
+        return bytes(out)
+
+    def encrypt_text(self, plaintext: str) -> str:
+        raw = plaintext.encode("utf-8")
+        salt = _xp_sec.token_bytes(16)
+        nonce = _xp_sec.token_bytes(16)
+        dk = _xp_hl.pbkdf2_hmac("sha256", self._machine_secret(), salt, 200_000, dklen=64)
+        enc_key, mac_key = dk[:32], dk[32:]
+        ct = self._xor_stream(raw, enc_key, nonce)
+        tag = _xp_hm.new(mac_key, salt + nonce + ct, _xp_hl.sha256).digest()
+        return _xp_b64.urlsafe_b64encode(salt + nonce + tag + ct).decode("ascii")
+
+    def decrypt_text(self, token: str) -> str:
+        blob = _xp_b64.urlsafe_b64decode(token.encode("ascii"))
+        if len(blob) < 64:
+            raise ValueError("Corrupt POSIX vault payload.")
+        salt, nonce, tag, ct = blob[:16], blob[16:32], blob[32:64], blob[64:]
+        dk = _xp_hl.pbkdf2_hmac("sha256", self._machine_secret(), salt, 200_000, dklen=64)
+        enc_key, mac_key = dk[:32], dk[32:]
+        exp_tag = _xp_hm.new(mac_key, salt + nonce + ct, _xp_hl.sha256).digest()
+        if not _xp_hm.compare_digest(tag, exp_tag):
+            raise ValueError("POSIX vault HMAC authentication failed.")
+        return self._xor_stream(ct, enc_key, nonce).decode("utf-8")
+
+    def save_secret(self, key: str, value: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        store = {}
+        if self.path.exists():
+            try:
+                store = _xp_js.loads(self.path.read_text(encoding="utf-8"))
+            except Exception:
+                store = {}
+        store[str(key)] = self.encrypt_text(str(value))
+        self.path.write_text(_xp_js.dumps(store, indent=2), encoding="utf-8")
+        try:
+            _xp_os.chmod(self.path, 0o600)
+        except Exception:
+            pass
+
+    def load_secret(self, key: str, default: str = "") -> str:
+        if not self.path.exists():
+            return default
+        try:
+            store = _xp_js.loads(self.path.read_text(encoding="utf-8"))
+            enc = store.get(str(key))
+            return self.decrypt_text(enc) if enc else default
+        except Exception:
+            return default
+# === END AETHER CROSS-PLATFORM VAULT FALLBACK v1.5.0 ===
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

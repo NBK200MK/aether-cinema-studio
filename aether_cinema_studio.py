@@ -1321,29 +1321,44 @@ def _install_op_spell_ui():
     import ctypes as _ct
     import json as _json
     import os as _os
+    from pathlib import Path as _Path
     import sys as _sys
     import tkinter as _tk
     import aether_cue_compiler as _acc
     import aether_hardware_bridge as _ahb
-    if getattr(AetherCinemaApp, "_op_spell_v142", False):
+    import aether_audio_reactive as _aar
+    import aether_rainmeter_skin as _ars
+
+    if getattr(AetherCinemaApp, "_op_spell_v150", False):
         return
-    AetherCinemaApp._op_spell_v142 = True
+    AetherCinemaApp._op_spell_v150 = True
     _orig_init = AetherCinemaApp.__init__
 
-    def _find_button(node, substr):
+    def _find_widget(node, cls, substr):
         for ch in node.winfo_children():
-            if isinstance(ch, _tk.Button) and substr in str(ch.cget("text")):
+            try:
+                if isinstance(ch, cls) and substr in str(ch.cget("text")):
+                    return ch
+            except Exception:
+                pass
+            hit = _find_widget(ch, cls, substr)
+            if hit is not None:
+                return hit
+        return None
+
+    def _find_scale(node):
+        for ch in node.winfo_children():
+            if isinstance(ch, _tk.Scale):
                 return ch
-            hit = _find_button(ch, substr)
+            hit = _find_scale(ch)
             if hit is not None:
                 return hit
         return None
 
     def _patched_init(self, *args, **kwargs):
-        # Prevent duplicate background pythonw instances fighting over UDP :56700 & Go 2 HID
         if _sys.platform == "win32" and not getattr(AetherCinemaApp, "_singleton_mutex", None):
             try:
-                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v143")
+                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v150")
                 if _ct.windll.kernel32.GetLastError() == 183:
                     hw = _ct.windll.user32.FindWindowW(None, "Aether Cinema Studio")
                     if hw:
@@ -1360,11 +1375,42 @@ def _install_op_spell_ui():
         self._closing_studio = False
         self.op_movie_var = _tk.StringVar(value="")
         self.op_vibe_var = _tk.StringVar(value="")
+        self.prime_sync_var = _tk.StringVar(value="")
+        self.spatial_mode_var = _tk.StringVar(value="CINEMA_S_CURVE // 0ms")
         self._last_seen_manifest_title = ""
 
-        # Deterministic clean shutdown so pythonw.exe never lingers as an orphan process
+        # Audio reactivity fallback monitor (Roadmap #2)
+        def _on_audio_env(env: dict):
+            if getattr(self, "_closing_studio", False):
+                return
+            try:
+                bri = int(env.get("bri_pct", 18))
+                punch = bool(env.get("transient", False))
+                go2 = getattr(_ahb, "_GO2_HID_SINGLETON", None)
+                if go2 is not None:
+                    if punch:
+                        go2.set_color(255, 64, 0, min(100, bri * 2))
+                    else:
+                        go2.set_color(0, 190, 255, min(95, bri + 35))
+                if hasattr(self, "status_var"):
+                    tag = " [BASS PUNCH!]" if punch else ""
+                    self.root.after(
+                        0,
+                        lambda: self.status_var.set(
+                            f"Audio Fallback ({self._audio_mon.backend_name}): Bri {bri}% | RMS {env.get('rms', 0):.3f}{tag}"
+                        ),
+                    )
+            except Exception:
+                pass
+
+        self._audio_mon = _aar.AudioReactiveMonitor(on_envelope=_on_audio_env)
+
         def _on_clean_close():
             self._closing_studio = True
+            try:
+                self._audio_mon.stop()
+            except Exception:
+                pass
             try:
                 br = getattr(self, "bridge", None)
                 if br is not None and hasattr(br, "close"):
@@ -1389,10 +1435,164 @@ def _install_op_spell_ui():
         except Exception:
             pass
 
-        copy_btn = _find_button(self.root, "Copy Prompt")
-        paste_btn = _find_button(self.root, "Paste & Apply")
+        # Helper to jump or nudge Studio's active clock smoothly (for Prime Video sync!)
+        scale_widget = _find_scale(self.root)
+
+        def _seek_to_seconds(target_sec: float, reason: str = ""):
+            t_clamped = max(0.0, float(target_sec))
+            moved = False
+            for attr in ("scrub_var", "time_var", "clock_var", "pos_var", "timeline_var"):
+                v = getattr(self, attr, None)
+                if v is not None and hasattr(v, "set"):
+                    try:
+                        v.set(t_clamped)
+                        moved = True
+                    except Exception:
+                        pass
+            if scale_widget is not None:
+                try:
+                    hi = float(scale_widget.cget("to"))
+                    if t_clamped > hi:
+                        scale_widget.configure(to=max(t_clamped + 30.0, hi))
+                    scale_widget.set(t_clamped)
+                    cmd = scale_widget.cget("command")
+                    if cmd:
+                        self.root.tk.call(cmd, str(t_clamped))
+                    moved = True
+                except Exception:
+                    pass
+            for mname in ("_on_scrub", "on_scrub", "_apply_timecode", "_update_clock", "seek_to"):
+                fn = getattr(self, mname, None)
+                if callable(fn):
+                    try:
+                        fn(t_clamped)
+                        moved = True
+                        break
+                    except Exception:
+                        pass
+            if hasattr(self, "status_var") and reason:
+                self.status_var.set(f"Prime Sync Locked -> {reason} ({'OK' if moved else 'Ready'})")
+
+        def _get_current_seconds() -> float:
+            if scale_widget is not None:
+                try:
+                    return float(scale_widget.get())
+                except Exception:
+                    pass
+            for attr in ("current_sec", "playhead_sec", "elapsed_sec"):
+                val = getattr(self, attr, None)
+                if isinstance(val, (int, float)):
+                    return float(val)
+            return 0.0
+
+        # 1. PRIME VIDEO SYNC + v1.5.0 ROADMAP CONTROLS DECK
+        copy_btn = _find_widget(self.root, _tk.Button, "Copy Prompt")
+        paste_btn = _find_widget(self.root, _tk.Button, "Paste & Apply")
+
         if copy_btn is not None:
             parent = copy_btn.master
+
+            # --- PRIME VIDEO STREAM SYNC & v1.5.0 ROADMAP BAR ---
+            v15_bar = _tk.Frame(parent, bg="#08131D", highlightbackground="#38FF7A", highlightthickness=1, padx=8, pady=6)
+            _tk.Label(
+                v15_bar,
+                text="PRIME / STREAMING SYNC (TYPE SPOKEN WORDS OR HH:MM:SS)  +  v1.5.0 ROADMAP:",
+                bg="#08131D", fg="#38FF7A", font=("Segoe UI", 8, "bold"), anchor="w",
+            ).pack(fill="x")
+
+            sync_row = _tk.Frame(v15_bar, bg="#08131D")
+            sync_row.pack(fill="x", pady=(3, 4))
+            ent_sync = _tk.Entry(
+                sync_row, textvariable=self.prime_sync_var, bg="#05080D", fg="#F0F6FC",
+                insertbackground="#00D8FF", relief="flat", font=("Consolas", 9, "bold"),
+            )
+            ent_sync.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 4))
+
+            def _do_snap_clock(*_a):
+                sec, msg = _acc.find_sync_target_seconds(getattr(self, "manifest", None), self.prime_sync_var.get())
+                if sec is not None:
+                    _seek_to_seconds(sec, msg)
+                elif hasattr(self, "status_var"):
+                    self.status_var.set(msg)
+
+            ent_sync.bind("<Return>", _do_snap_clock)
+
+            _tk.Button(
+                sync_row, text="Snap Clock", command=_do_snap_clock,
+                bg="#00D8FF", fg="#051018", relief="flat", font=("Segoe UI", 8, "bold"), padx=8, cursor="hand2",
+            ).pack(side="left", padx=(0, 3))
+            _tk.Button(
+                sync_row, text="-0.5s",
+                command=lambda: _seek_to_seconds(max(0.0, _get_current_seconds() - 0.5), "Nudged -0.5s"),
+                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
+            ).pack(side="left", padx=(0, 2))
+            _tk.Button(
+                sync_row, text="+0.5s",
+                command=lambda: _seek_to_seconds(_get_current_seconds() + 0.5, "Nudged +0.5s"),
+                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
+            ).pack(side="left")
+
+            rm_row = _tk.Frame(v15_bar, bg="#08131D")
+            rm_row.pack(fill="x", pady=(2, 0))
+
+            btn_audio = _tk.Button(
+                rm_row, text="Audio Fallback: OFF",
+                bg="#182232", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=2, cursor="hand2",
+            )
+
+            def _toggle_audio():
+                if self._audio_mon.running:
+                    self._audio_mon.stop()
+                    btn_audio.configure(text="Audio Fallback: OFF", bg="#182232", fg="#C9D1D9")
+                    if hasattr(self, "status_var"):
+                        self.status_var.set("Audio Reactivity Fallback paused (SRT screenplay clock active).")
+                else:
+                    self._audio_mon.start()
+                    btn_audio.configure(text="Audio Fallback: LIVE", bg="#143D25", fg="#38FF7A")
+                    if hasattr(self, "status_var"):
+                        self.status_var.set("Audio Reactivity Fallback ARMED (14-48% chiaroscuro envelope).")
+
+            btn_audio.configure(command=_toggle_audio)
+            btn_audio.pack(side="left", padx=(0, 4))
+
+            _SPATIAL_PRESETS = [
+                ("Curve: S-Curve 0ms", 0, "CINEMA_S_CURVE"),
+                ("Wave: 140ms S-Curve", 140, "CINEMA_S_CURVE"),
+                ("Wave: 260ms P31-CRT", 260, "CRT_PHOSPHOR_DECAY"),
+                ("Curve: Tactical Snap", 60, "TACTICAL_SNAP"),
+            ]
+            self._sp_idx = 0
+            btn_spatial = _tk.Button(
+                rm_row, text=_SPATIAL_PRESETS[0][0],
+                bg="#182232", fg="#00D8FF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=2, cursor="hand2",
+            )
+
+            def _cycle_spatial():
+                self._sp_idx = (self._sp_idx + 1) % len(_SPATIAL_PRESETS)
+                lbl, ms, crv = _SPATIAL_PRESETS[self._sp_idx]
+                _ahb.SPATIAL_SCHEDULER.configure(spread_ms=ms, curve_name=crv)
+                btn_spatial.configure(text=lbl)
+                if hasattr(self, "status_var"):
+                    self.status_var.set(f"Spatial Zone Engine -> {crv} | Front-to-Rear Wave Delay: {ms}ms")
+
+            btn_spatial.configure(command=_cycle_spatial)
+            btn_spatial.pack(side="left", padx=(0, 4))
+
+            def _export_rmskin():
+                inc_p = _Path.cwd() / "abyss_cue_bridge.inc"
+                res = _ars.install_or_export_rainmeter_hud(bridge_inc_path=inc_p)
+                if hasattr(self, "status_var"):
+                    if res["installed_ini"]:
+                        self.status_var.set(f"Rainmeter HUD Installed & .rmskin exported -> {res['rmskin_path']}")
+                    else:
+                        self.status_var.set(f"Exported official Rainmeter package -> {res['rmskin_path']}")
+
+            _tk.Button(
+                rm_row, text="Export/Load Rainmeter .rmskin", command=_export_rmskin,
+                bg="#271433", fg="#E8B4FF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=2, cursor="hand2",
+            ).pack(side="left")
+
+            # --- ANY-MOVIE OP SPELL BAR ---
             box = _tk.Frame(parent, bg="#0D141F", highlightbackground="#00D8FF", highlightthickness=1, padx=8, pady=6)
             _tk.Label(
                 box, text="TARGET FILM / SHOW (TYPE ANY TITLE OR LOAD .SRT):",
@@ -1423,10 +1623,10 @@ def _install_op_spell_ui():
             chips = _tk.Frame(box, bg="#0D141F")
             chips.pack(fill="x")
             for short, full_t, vibe_t in (
+                ("The Abyss", "The Abyss: Special Edition (1989)", "Mikael Salomon deep-trench cyan, rig tungsten & NTI bioluminescent violet"),
                 ("BR 2049", "Blade Runner 2049 (2017)", "Roger Deakins sodium-vapor orange & rain-soaked cyan neon"),
                 ("Dune 2", "Dune: Part Two (2024)", "Greig Fraser Arrakis spice ochre & Fremen deep-blue"),
                 ("Alien", "Alien (1979)", "Nostromo wet industrial tungsten & MU-TH-UR CRT green"),
-                ("Matrix", "The Matrix (1999)", "P31 phosphor code green & Nebuchadnezzar arc-weld cyan"),
             ):
                 _tk.Button(
                     chips, text=short,
@@ -1436,10 +1636,14 @@ def _install_op_spell_ui():
                 ).pack(side="left", padx=(0, 3))
 
             if copy_btn.winfo_manager() == "pack":
-                box.pack(fill="x", pady=(4, 6), before=copy_btn)
+                v15_bar.pack(fill="x", pady=(4, 4), before=copy_btn)
+                box.pack(fill="x", pady=(0, 6), before=copy_btn)
             elif copy_btn.winfo_manager() == "grid":
                 gi = copy_btn.grid_info()
-                box.grid(row=max(0, int(gi.get("row", 1))), column=int(gi.get("column", 0)), sticky="ew", pady=(4, 6))
+                r0 = max(0, int(gi.get("row", 1)))
+                c0 = int(gi.get("column", 0))
+                v15_bar.grid(row=r0, column=c0, sticky="ew", pady=(4, 4))
+                box.grid(row=r0, column=c0, sticky="ew", pady=(4, 6))
 
             def _on_copy_op_spell():
                 typed = self.op_movie_var.get().strip()

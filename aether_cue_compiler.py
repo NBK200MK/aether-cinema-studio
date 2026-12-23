@@ -998,6 +998,57 @@ _EXPECTED_ARCHETYPES = (
 )
 
 
+def find_sync_target_seconds(manifest: dict | None, query: str) -> tuple[float | None, str]:
+    '''Prime Video / Streaming instant sync helper: accepts either a timestamp
+    ('01:04:15', '12:30', '95') OR spoken subtitle keywords ('water', 'breach', 'coffey')
+    and returns (target_seconds, matched_summary).
+    '''
+    q = str(query or "").strip()
+    if not q:
+        return None, "Enter a Prime Video timecode (e.g. 01:04:12) or 2 words of dialogue."
+    # Check HH:MM:SS or MM:SS first
+    tc_m = _op_re.match(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$", q)
+    if tc_m:
+        hh = int(tc_m.group(1) or 0)
+        mm = int(tc_m.group(2) or 0)
+        ss = int(tc_m.group(3) or 0)
+        ms = int((tc_m.group(4) or "0").ljust(3, "0")[:3])
+        sec = hh * 3600.0 + mm * 60.0 + ss + (ms / 1000.0)
+        return sec, f"Timecode {hh:02d}:{mm:02d}:{ss:02d}"
+    if _op_re.match(r"^\d+(?:\.\d+)?$", q):
+        sec = float(q)
+        return sec, f"{sec:.1f}s"
+
+    man = manifest or {}
+    cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
+    q_low = q.lower()
+    words = [w for w in _op_re.split(r"\W+", q_low) if w]
+    best_sec = None
+    best_txt = ""
+    best_score = 0
+    for c in cues:
+        if not isinstance(c, dict):
+            continue
+        hay = " ".join(
+            str(c.get(k) or "") for k in ("text", "sample_text", "dialogue", "hud_header", "state", "archetype")
+        )
+        hay_low = hay.lower()
+        score = 10 if q_low in hay_low else sum(2 for w in words if w in hay_low)
+        if score > best_score:
+            st_sec = c.get("start_sec")
+            if st_sec is None:
+                st_sec = c.get("start", c.get("tc_sec", 0.0))
+            try:
+                best_sec = float(st_sec)
+                best_score = score
+                best_txt = hay.strip().replace("\n", " ")[:64]
+            except Exception:
+                pass
+    if best_sec is not None:
+        return best_sec, f'Matched "{best_txt}" @ {best_sec:.1f}s'
+    return None, f'No subtitle cue matching "{q}" in loaded track.'
+
+
 def clean_release_movie_title(raw_name: str) -> str:
     s = str(raw_name or "").strip()
     s = _op_re.sub(r"\.(srt|ass|ssa|vtt|sub|zip|mkv|mp4)$", "", s, flags=_op_re.IGNORECASE)
@@ -1035,10 +1086,6 @@ def _clean_num(val, lo: int, hi: int, default: int) -> int:
 
 
 def extract_ai_palette_json(raw_clip: str) -> dict:
-    '''Bulletproof AI JSON extractor & sanitizer: handles markdown fences, trailing commas,
-    wrapper keys ('states'/'palette'/'archetypes'), percentage strings ('28%'), 8-char #RRGGBBAA
-    alpha hex codes, and enforces the 14-48% dark-room Mini-LED/OLED brightness ceiling.
-    '''
     txt = str(raw_clip or "").strip()
     txt = _op_re.sub(r"^```(?:json)?\s*", "", txt, flags=_op_re.IGNORECASE)
     txt = _op_re.sub(r"\s*```$", "", txt)

@@ -803,22 +803,152 @@ class AetherDirectHardwareActuator:
 # === BEGIN AETHER GO2 DIRECT HID DRIVER v1.4.3 ===
 import ctypes as _go2_ct
 from ctypes import wintypes as _go2_wt
+import glob as _go2_glob
+import math as _go2_math
+import os as _go2_os
+from pathlib import Path as _go2_Path
 import sys as _go2_sys
 import threading as _go2_th
 import time as _go2_time
 
 
-class _LegionGo2DirectHID:
-    '''Zero-OpenRGB native Win32 HID driver for Lenovo Legion Go / Go 2 (VID_17EF, PID_61EB..61EE).
-    Features explicit 64-bit ctypes signatures, persistent handle reuse, 12Hz (85ms) MCU pacing,
-    and automatic sleep/detach/reattach custom-mode re-arming across all 3 controller profiles.
+def apply_crossfade_curve(t: float, curve: str = "CINEMA_S_CURVE") -> float:
+    '''Roadmap #3: Perceptual zone blending & crossfade easing curves (0.0 .. 1.0).'''
+    x = max(0.0, min(1.0, float(t)))
+    mode = str(curve or "CINEMA_S_CURVE").upper()
+    if mode == "LINEAR":
+        return x
+    if mode == "CRT_PHOSPHOR_DECAY":
+        # Fast P31 phosphor attack with long exponential persistence tail
+        return 1.0 - pow(1.0 - x, 2.8)
+    if mode == "TACTICAL_SNAP":
+        return 1.0 if x >= 0.35 else (x / 0.35) * 0.85
+    # Default CINEMA_S_CURVE (C2-continuous quintic Perlin smootherstep)
+    return x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+
+
+def interpolate_rgb_curve(
+    rgb_from: tuple[int, int, int],
+    rgb_to: tuple[int, int, int],
+    t: float,
+    curve: str = "CINEMA_S_CURVE",
+) -> tuple[int, int, int]:
+    e = apply_crossfade_curve(t, curve)
+    return (
+        max(0, min(255, int(round(rgb_from[0] + (rgb_to[0] - rgb_from[0]) * e)))),
+        max(0, min(255, int(round(rgb_from[1] + (rgb_to[1] - rgb_from[1]) * e)))),
+        max(0, min(255, int(round(rgb_from[2] + (rgb_to[2] - rgb_from[2]) * e)))),
+    )
+
+
+class SpatialZoneScheduler:
+    '''Roadmap #3: Multi-room spatial wave delay & crossfade curve coordinator.
+    Propagates lighting transitions front-to-back across spatial roles (e.g. screen strip 0ms ->
+    handheld thumbsticks 90ms -> rear lamp 220ms) while respecting the 12Hz coalescer floor.
     '''
-    GO2_PIDS = ("pid_61eb", "pid_61ec", "pid_61ed", "pid_61ee")
+    ROLE_FACTORS = {
+        "PHOSPHOR_PRIMARY": 0.0,
+        "GRADIENT_SWEEP": 0.28,
+        "STICK_ACCENT": 0.55,
+        "ROOM_ENVELOPE": 0.80,
+        "PHOSPHOR_SECONDARY": 1.0,
+    }
+
+    def __init__(self):
+        self.spread_ms: int = 0
+        self.curve_name: str = "CINEMA_S_CURVE"
+        self._gen = 0
+        self._lock = _go2_th.Lock()
+
+    def configure(self, spread_ms: int = 0, curve_name: str = "CINEMA_S_CURVE") -> None:
+        with self._lock:
+            self.spread_ms = max(0, min(2500, int(spread_ms)))
+            self.curve_name = str(curve_name or "CINEMA_S_CURVE").upper()
+            self._gen += 1
+
+    def role_delay_sec(self, role: str) -> float:
+        factor = self.ROLE_FACTORS.get(str(role or "").upper(), 0.5)
+        return (self.spread_ms * factor) / 1000.0
+
+    def dispatch_delayed(self, role: str, fn, *args, **kwargs) -> None:
+        delay_s = self.role_delay_sec(role)
+        if delay_s <= 0.005:
+            fn(*args, **kwargs)
+            return
+        with self._lock:
+            token = self._gen
+
+        def _delayed():
+            with self._lock:
+                if token != self._gen:
+                    return
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                pass
+
+        tmr = _go2_th.Timer(delay_s, _delayed)
+        tmr.daemon = True
+        tmr.start()
+
+
+SPATIAL_SCHEDULER = SpatialZoneScheduler()
+
+
+def send_posix_adalight_serial(port_path: str, leds_rgb: list[tuple[int, int, int]], baud: int = 115200) -> bool:
+    '''Roadmap #1: Zero-pyserial POSIX (Linux / SteamOS / macOS) USB Adalight driver via stdlib termios.'''
+    if _go2_sys.platform == "win32" or not leds_rgb:
+        return False
+    try:
+        import termios
+        cnt = min(490, len(leds_rgb))
+        hi = ((cnt - 1) >> 8) & 0xFF
+        lo = (cnt - 1) & 0xFF
+        chk = hi ^ lo ^ 0x55
+        frame = bytearray([0x41, 0x64, 0x61, hi, lo, chk])  # "Ada" + XOR checksum
+        for r, g, b in leds_rgb[:cnt]:
+            frame.extend((max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b)))))
+
+        fd = _go2_os.open(port_path, _go2_os.O_RDWR | _go2_os.O_NOCTTY | _go2_os.O_NONBLOCK)
+        try:
+            attrs = termios.tcgetattr(fd)
+            baud_const = getattr(termios, f"B{baud}", termios.B115200)
+            attrs[0] = 0
+            attrs[1] = 0
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0
+            attrs[4] = baud_const
+            attrs[5] = baud_const
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            _go2_os.write(fd, bytes(frame))
+            return True
+        finally:
+            _go2_os.close(fd)
+    except Exception:
+        return False
+
+
+def discover_posix_adalight_ports() -> list[str]:
+    if _go2_sys.platform == "win32":
+        return []
+    pats = ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/cu.usbserial*", "/dev/cu.usbmodem*")
+    out = []
+    for pat in pats:
+        out.extend(sorted(_go2_glob.glob(pat)))
+    return out
+
+
+class _LegionGo2DirectHID:
+    '''Zero-OpenRGB native HID driver for Lenovo Legion Go / Go 2 (VID_17EF, PID_61EB..61EE).
+    Supports BOTH Windows 11 (Win32 hid.dll 64-bit) AND SteamOS / Linux (/dev/hidraw* sysfs)!
+    '''
+    GO2_PIDS = ("61eb", "61ec", "61ed", "61ee")
 
     def __init__(self):
         self._lock = _go2_th.Lock()
         self._path = None
         self._handle = None
+        self._posix_fd = None
         self._mode_armed = False
         self._last_rgb = None
         self._last_ts = 0.0
@@ -827,6 +957,77 @@ class _LegionGo2DirectHID:
         self._hid = None
         self._setupapi = None
 
+    @staticmethod
+    def build_rgb_packet(sub_cmd: int, payload: bytes | list[int], cmd: int = 0x10, dev_type: int = 0x00) -> bytes:
+        pkt = bytearray(64)
+        pkt[0] = 0x05  # GO_OUTPUT_REPORT_ID
+        pkt[1] = 0x00  # MCU_CONFIG_DATA
+        pkt[2] = cmd & 0xFF
+        pkt[3] = sub_cmd & 0xFF
+        pkt[4] = dev_type & 0xFF
+        raw = bytes(payload)
+        pkt[5 : 5 + min(59, len(raw))] = raw[:59]
+        return bytes(pkt)
+
+    # --- SteamOS / Bazzite / Linux hidraw backend ---
+    def _discover_linux_hidraw(self) -> str | None:
+        if not _go2_sys.platform.startswith("linux"):
+            return None
+        for uev in sorted(_go2_Path("/sys/class/hidraw").glob("hidraw*/device/uevent")):
+            try:
+                txt = uev.read_text(encoding="utf-8", errors="ignore").lower()
+                if "17ef" in txt and any(pid in txt for pid in self.GO2_PIDS):
+                    if "input2" in txt or "/0003:17ef:" in txt or ":02" in txt:
+                        dev_node = "/dev/" + uev.parent.parent.name
+                        if _go2_os.access(dev_node, _go2_os.W_OK):
+                            return dev_node
+            except Exception:
+                continue
+        return None
+
+    def _set_color_linux(self, rgb: tuple[int, int, int, int]) -> bool:
+        with self._lock:
+            now = _go2_time.monotonic()
+            if rgb == self._last_rgb and (now - self._last_ts) < 2.5:
+                return True
+            wait_s = 0.085 - (now - self._last_ts)
+            if 0.0 < wait_s <= 0.085:
+                _go2_time.sleep(wait_s)
+            if self._posix_fd is None:
+                node = self._discover_linux_hidraw()
+                if not node:
+                    return False
+                try:
+                    self._posix_fd = _go2_os.open(node, _go2_os.O_RDWR | _go2_os.O_NONBLOCK)
+                    self._mode_armed = False
+                except Exception:
+                    self._posix_fd = None
+                    return False
+            try:
+                if not self._mode_armed:
+                    _go2_os.write(self._posix_fd, self.build_rgb_packet(0x02, [0x02]))
+                    _go2_time.sleep(0.018)
+                    _go2_os.write(self._posix_fd, self.build_rgb_packet(0x03, [0x01]))
+                    _go2_time.sleep(0.018)
+                    for slot in (0x04, 0x05, 0x06):
+                        _go2_os.write(self._posix_fd, self.build_rgb_packet(slot, [0x00, rgb[0], rgb[1], rgb[2], rgb[3], 50]))
+                        _go2_time.sleep(0.012)
+                    self._mode_armed = True
+                else:
+                    _go2_os.write(self._posix_fd, self.build_rgb_packet(0x04, [0x00, rgb[0], rgb[1], rgb[2], rgb[3], 50]))
+                self._last_rgb = rgb
+                self._last_ts = _go2_time.monotonic()
+                return True
+            except Exception:
+                try:
+                    _go2_os.close(self._posix_fd)
+                except Exception:
+                    pass
+                self._posix_fd = None
+                self._mode_armed = False
+                return False
+
+    # --- Windows 11 64-bit Win32 hid.dll backend ---
     def _init_win32(self) -> bool:
         if _go2_sys.platform != "win32" or not hasattr(_go2_ct, "WinDLL"):
             return False
@@ -867,6 +1068,12 @@ class _LegionGo2DirectHID:
     def close(self) -> None:
         with self._lock:
             self._close_unlocked()
+            if self._posix_fd is not None:
+                try:
+                    _go2_os.close(self._posix_fd)
+                except Exception:
+                    pass
+                self._posix_fd = None
 
     def _close_unlocked(self) -> None:
         if self._valid_handle(self._handle) and self._k32 is not None:
@@ -876,18 +1083,6 @@ class _LegionGo2DirectHID:
                 pass
         self._handle = None
         self._mode_armed = False
-
-    @staticmethod
-    def build_rgb_packet(sub_cmd: int, payload: bytes | list[int], cmd: int = 0x10, dev_type: int = 0x00) -> bytes:
-        pkt = bytearray(64)
-        pkt[0] = 0x05  # GO_OUTPUT_REPORT_ID
-        pkt[1] = 0x00  # MCU_CONFIG_DATA
-        pkt[2] = cmd & 0xFF
-        pkt[3] = sub_cmd & 0xFF
-        pkt[4] = dev_type & 0xFF
-        raw = bytes(payload)
-        pkt[5 : 5 + min(59, len(raw))] = raw[:59]
-        return bytes(pkt)
 
     def _discover_path(self):
         if not self._init_win32():
@@ -947,7 +1142,7 @@ class _LegionGo2DirectHID:
                     if setupapi.SetupDiGetDeviceInterfaceDetailW(hinfo, _go2_ct.byref(did), buf, req.value, None, None):
                         p = _go2_ct.wstring_at(_go2_ct.addressof(buf) + 4)
                         pl = p.lower()
-                        if "vid_17ef" in pl and any(x in pl for x in self.GO2_PIDS):
+                        if "vid_17ef" in pl and any(f"pid_{x}" in pl for x in self.GO2_PIDS):
                             h = k32.CreateFileW(p, 0, 3, None, 3, 0, None)
                             if self._valid_handle(h):
                                 pp = _go2_ct.c_void_p()
@@ -976,19 +1171,20 @@ class _LegionGo2DirectHID:
         return ok
 
     def set_color(self, r: int, g: int, b: int, bri_pct: int = 82) -> bool:
-        if not self._init_win32():
-            return False
         rgb = (
             max(0, min(255, int(r))),
             max(0, min(255, int(g))),
             max(0, min(255, int(b))),
             max(15, min(100, int(bri_pct))),
         )
+        if _go2_sys.platform.startswith("linux"):
+            return self._set_color_linux(rgb)
+        if not self._init_win32():
+            return False
         with self._lock:
             now = _go2_time.monotonic()
             if rgb == self._last_rgb and (now - self._last_ts) < 2.5:
                 return True
-            # 12Hz (85ms) MCU rate guard prevents controller HID report saturation during rapid scrubbing
             wait_s = 0.085 - (now - self._last_ts)
             if 0.0 < wait_s <= 0.085:
                 _go2_time.sleep(wait_s)
@@ -1008,11 +1204,10 @@ class _LegionGo2DirectHID:
 
             try:
                 if not self._mode_armed:
-                    self._tx_unlocked(0x02, [0x02])  # LIGHT_MODE_SEL -> RGB_MODE_CUSTOM
+                    self._tx_unlocked(0x02, [0x02])
                     _go2_time.sleep(0.018)
-                    self._tx_unlocked(0x03, [0x01])  # LIGHT_PROFILE_SEL -> Profile 1
+                    self._tx_unlocked(0x03, [0x01])
                     _go2_time.sleep(0.018)
-                    # Sync all 3 profile slots once on initial arm so active profile always matches
                     for slot in (0x04, 0x05, 0x06):
                         self._tx_unlocked(slot, [0x00, rgb[0], rgb[1], rgb[2], rgb[3], 50])
                         _go2_time.sleep(0.012)
@@ -1022,7 +1217,6 @@ class _LegionGo2DirectHID:
                     return True
 
                 if not self._tx_unlocked(0x04, [0x00, rgb[0], rgb[1], rgb[2], rgb[3], 50]):
-                    # Controller likely slept or detached; close & re-discover on next frame
                     self._close_unlocked()
                     self._path = None
                     return False
@@ -1042,7 +1236,14 @@ if "send_openrgb_color" in globals():
     _orig_send_openrgb_color = send_openrgb_color
 
     def send_openrgb_color(host="127.0.0.1", port=6742, rgb=(0, 216, 255), timeout=0.35):
-        go2_ok = _GO2_HID_SINGLETON.set_color(rgb[0], rgb[1], rgb[2], 82)
+        def _fire_sticks():
+            _GO2_HID_SINGLETON.set_color(rgb[0], rgb[1], rgb[2], 82)
+
+        if SPATIAL_SCHEDULER.spread_ms > 0:
+            SPATIAL_SCHEDULER.dispatch_delayed("STICK_ACCENT", _fire_sticks)
+            go2_ok = True
+        else:
+            go2_ok = _GO2_HID_SINGLETON.set_color(rgb[0], rgb[1], rgb[2], 82)
         orgb_devs = 0
         try:
             orgb_devs = _orig_send_openrgb_color(host=host, port=port, rgb=rgb, timeout=timeout)

@@ -20,7 +20,7 @@ CORE_FILES = (
     "aether_cue_compiler.py",
     "aether_safe_subtitles.py",
     "aether_hardware_bridge.py",
-    "aether_secret_vault.py",
+    "aether_secret_vault.py", "aether_audio_reactive.py", "aether_rainmeter_skin.py",
     "README.md",
     "SECURITY.md",
     "LICENSE",
