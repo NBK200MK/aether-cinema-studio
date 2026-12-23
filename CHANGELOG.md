@@ -2,6 +2,12 @@
 
 All notable changes to **Aether Cinema Studio** will be documented in this file.
 
+## [1.7.2] - 2026-12-23
+
+### Added
+- **Fullscreen 3D Seafloor Bathymetry & Sonar Cyberdeck HUD (`v1.7.0`):** 24 FPS fullscreen topographic canyon mesh, rotating P31 sonar array, hydrophone waveform scope, `[SDH]` klaxon banners, and AI-designable `BENTHIC_SEAFLOOR` skin mode.
+- **TTK Master Playback Clock & Crane-Crash Klaxon Escalator (`v1.7.1v1.7.2`):** Full Windows 11 `ttk` (`TButton`/`TScale`) clock synchronization, direct Wi-Fi subnet LIFX + Go 2 HID frame dispatch, and automatic `HULL_HAZARD` Red/Amber klaxon strobing on action/panic dialogue clusters.
+
 ## [1.6.1] - 2026-12-23
 
 ### Fixed
