@@ -1270,3 +1270,127 @@ def forward_gibson_lamparray_udp(rgb: tuple[int, int, int]) -> None:
     except Exception:
         pass
 # === END AETHER LAMPARRAY UDP BRIDGE v1.6.0 ===
+
+# === BEGIN AETHER DIRECT LIVE DISPATCH v1.7.1 ===
+import socket as _dlx_sock
+import struct as _dlx_struct
+import threading as _dlx_th
+import time as _dlx_time
+
+_DLX_LOCK = _dlx_th.Lock()
+_DLX_SEQ = 0
+_DLX_LAST_TS = 0.0
+_DLX_LAST_SIG = None
+_DLX_LOCAL_IP = None
+_DLX_SUBNET_BCAST = None
+
+
+def _get_wifi_lan_endpoints() -> tuple[str, str]:
+    global _DLX_LOCAL_IP, _DLX_SUBNET_BCAST
+    if _DLX_LOCAL_IP and _DLX_SUBNET_BCAST:
+        return _DLX_LOCAL_IP, _DLX_SUBNET_BCAST
+    try:
+        s = _dlx_sock.socket(_dlx_sock.AF_INET, _dlx_sock.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        lip = s.getsockname()[0]
+        s.close()
+        parts = lip.split(".")
+        if len(parts) == 4 and not lip.startswith("127."):
+            _DLX_LOCAL_IP = lip
+            _DLX_SUBNET_BCAST = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+            return _DLX_LOCAL_IP, _DLX_SUBNET_BCAST
+    except Exception:
+        pass
+    return "0.0.0.0", "255.255.255.255"
+
+
+def _hex_rgb(hx: str, default: tuple[int, int, int] = (0, 216, 255)) -> tuple[int, int, int]:
+    s = str(hx or "").strip().lstrip("#")
+    if len(s) >= 6:
+        try:
+            return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+        except Exception:
+            pass
+    return default
+
+
+def build_lifx_setcolor_49b(hue_deg: int, sat_pct: int, bri_pct: int, kelvin: int, fade_ms: int = 450, seq: int = 1) -> bytes:
+    h16 = int(round((float(hue_deg) % 360.0) / 360.0 * 65535.0)) & 0xFFFF
+    s16 = int(round(max(0.0, min(100.0, float(sat_pct))) / 100.0 * 65535.0)) & 0xFFFF
+    b16 = int(round(max(0.0, min(100.0, float(bri_pct))) / 100.0 * 65535.0)) & 0xFFFF
+    k16 = max(1500, min(9000, int(kelvin))) & 0xFFFF
+    dur = max(0, int(fade_ms)) & 0xFFFFFFFF
+    hdr = _dlx_struct.pack("<HHIQ6sBBQHH", 49, 0x3400, 0x41455448, 0, b"\x00" * 6, 0, seq & 0xFF, 0, 102, 0)
+    pay = _dlx_struct.pack("<BHHHHI", 0, h16, s16, b16, k16, dur)
+    return hdr + pay
+
+
+def dispatch_live_cinema_frame(
+    lifx_hsbk: list | tuple,
+    pri_hex: str,
+    sec_hex: str,
+    stk_hex: str,
+    fade_ms: int = 450,
+    force: bool = False,
+) -> dict:
+    '''Guaranteed 11Hz-coalesced direct hardware transmitter for LIFX Wi-Fi subnet + Go 2 HID sticks + LampArray.'''
+    global _DLX_SEQ, _DLX_LAST_TS, _DLX_LAST_SIG
+    h = int(lifx_hsbk[0]) if len(lifx_hsbk) > 0 else 204
+    s = int(lifx_hsbk[1]) if len(lifx_hsbk) > 1 else 85
+    b = int(lifx_hsbk[2]) if len(lifx_hsbk) > 2 else 18
+    k = int(lifx_hsbk[3]) if len(lifx_hsbk) > 3 else 3500
+    sig = (h, s, b, k, str(pri_hex), str(stk_hex))
+
+    with _DLX_LOCK:
+        now = _dlx_time.monotonic()
+        if not force and sig == _DLX_LAST_SIG and (now - _DLX_LAST_TS) < 2.0:
+            return {"skipped": True}
+        wait_s = 0.090 - (now - _DLX_LAST_TS)
+        if 0.0 < wait_s <= 0.090:
+            _dlx_time.sleep(wait_s)
+        _DLX_SEQ = (_DLX_SEQ + 1) & 0xFF
+        seq = _DLX_SEQ
+        _DLX_LAST_SIG = sig
+        _DLX_LAST_TS = _dlx_time.monotonic()
+
+    # 1. Native Go 2 Direct HID Thumbstick Rings (always fires, even if OpenRGB is OFF!)
+    sr, sg, sb = _hex_rgb(stk_hex, _hex_rgb(pri_hex))
+    go2_ok = False
+    if "_GO2_HID_SINGLETON" in globals():
+        try:
+            go2_ok = bool(_GO2_HID_SINGLETON.set_color(sr, sg, sb, max(35, min(100, b * 2))))
+        except Exception:
+            go2_ok = False
+
+    # 2. LIFX 49-byte SetColor bound directly to active Wi-Fi interface subnet broadcast + global broadcast
+    lifx_ok = False
+    pkt = build_lifx_setcolor_49b(h, s, b, k, fade_ms=fade_ms, seq=seq)
+    lip, sbcast = _get_wifi_lan_endpoints()
+    targets = {sbcast, "255.255.255.255"}
+    try:
+        usock = _dlx_sock.socket(_dlx_sock.AF_INET, _dlx_sock.SOCK_DGRAM)
+        usock.setsockopt(_dlx_sock.SOL_SOCKET, _dlx_sock.SO_BROADCAST, 1)
+        if lip != "0.0.0.0":
+            try:
+                usock.bind((lip, 0))
+            except Exception:
+                pass
+        for tgt in targets:
+            try:
+                usock.sendto(pkt, (tgt, 56700))
+                lifx_ok = True
+            except Exception:
+                pass
+        usock.close()
+    except Exception:
+        pass
+
+    # 3. Local LampArray :9881 tap
+    if "forward_gibson_lamparray_udp" in globals():
+        try:
+            forward_gibson_lamparray_udp((sr, sg, sb))
+        except Exception:
+            pass
+
+    return {"lifx_ok": lifx_ok, "go2_ok": go2_ok, "subnet": sbcast}
+# === END AETHER DIRECT LIVE DISPATCH v1.7.1 ===

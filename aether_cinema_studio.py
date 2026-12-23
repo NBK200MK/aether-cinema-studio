@@ -1322,6 +1322,7 @@ def _install_op_spell_ui():
     import json as _json
     import os as _os
     from pathlib import Path as _Path
+    import re as _re
     import sys as _sys
     import time as _time
     import tkinter as _tk
@@ -1332,45 +1333,42 @@ def _install_op_spell_ui():
     import aether_acoustic_sync as _aas
     import aether_visualizer_widget as _avw
 
-    if getattr(AetherCinemaApp, "_op_spell_v160", False):
+    if getattr(AetherCinemaApp, "_op_spell_v171", False):
         return
-    AetherCinemaApp._op_spell_v160 = True
+    AetherCinemaApp._op_spell_v171 = True
     _orig_init = AetherCinemaApp.__init__
 
-    def _find_widget(node, cls, substr):
+    def _find_any_button(node, substr):
+        '''Matches BOTH classic tk.Button ("Button") AND Windows 11 ttk.Button ("TButton")!'''
+        sub_l = substr.lower()
         for ch in node.winfo_children():
             try:
-                if isinstance(ch, cls) and substr in str(ch.cget("text")):
+                if ch.winfo_class() in ("Button", "TButton") and sub_l in str(ch.cget("text")).lower():
                     return ch
             except Exception:
                 pass
-            hit = _find_widget(ch, cls, substr)
+            hit = _find_any_button(ch, substr)
             if hit is not None:
                 return hit
         return None
 
-    def _find_scale(node):
+    def _find_any_scale(node):
+        '''Matches BOTH classic tk.Scale ("Scale") AND Windows 11 ttk.Scale ("TScale")!'''
         for ch in node.winfo_children():
-            if isinstance(ch, _tk.Scale):
-                return ch
-            hit = _find_scale(ch)
-            if hit is not None:
-                return hit
-        return None
-
-    def _hex_to_rgb_tuple(hx: str) -> tuple[int, int, int]:
-        s = str(hx or "#00D8FF").lstrip("#")
-        if len(s) >= 6:
             try:
-                return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+                if ch.winfo_class() in ("Scale", "TScale"):
+                    return ch
             except Exception:
                 pass
-        return (0, 216, 255)
+            hit = _find_any_scale(ch)
+            if hit is not None:
+                return hit
+        return None
 
     def _patched_init(self, *args, **kwargs):
         if _sys.platform == "win32" and not getattr(AetherCinemaApp, "_singleton_mutex", None):
             try:
-                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v160")
+                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v171")
                 if _ct.windll.kernel32.GetLastError() == 183:
                     hw = _ct.windll.user32.FindWindowW(None, "Aether Cinema Studio")
                     if hw:
@@ -1387,48 +1385,99 @@ def _install_op_spell_ui():
         self._closing_studio = False
         self.op_movie_var = _tk.StringVar(value="")
         self.op_vibe_var = _tk.StringVar(value="")
-        self.prime_sync_var = _tk.StringVar(value="")
+        self.prime_sync_var = _tk.StringVar(value="00:43:55")
         self.mic_hud_var = _tk.StringVar(value="Mic Ear: Indexing .SRT dialogue...")
-        # Radio Selector: "OFF" | "WIDGET" | "RAINMETER_BOTH" (defaults to WIDGET so playing auto-launches HUD!)
         self.viz_mode_var = _tk.StringVar(value="FULLSCREEN_DECK")
         self._viz_manual_preview = False
         self._was_playing_prev = False
         self._rainmeter_active = False
         self._last_seen_manifest_title = ""
         self._last_indexed_sig = ""
-        self._last_lamparray_hex = ""
-        self._fallback_playing = False
-        self._fallback_wall_t0 = 0.0
-        self._fallback_media_t0 = 0.0
+        self._escalated_manifest_id = None
 
-        self._viz_widget = _avw.AetherVisualizerWidget(
-            self.root,
-            on_manual_close=lambda: setattr(self, "_viz_manual_preview", False),
-            on_toggle_play=lambda: (_find_widget(self.root, _tk.Button, "Pause") or _find_widget(self.root, _tk.Button, "Play")).invoke() if (_find_widget(self.root, _tk.Button, "Pause") or _find_widget(self.root, _tk.Button, "Play")) else None,
-        )
+        # Deterministic Master Playhead Clock (guarantees F9 / Play advances timecode even if ttk slider is passive!)
+        self._master_playing = False
+        self._master_base_sec = 0.0
+        self._master_wall_t0 = _time.monotonic()
+        self._acoustic_hazard_until = 0.0
 
-        scale_widget = _find_scale(self.root)
+        def _get_scale():
+            return _find_any_scale(self.root)
 
-        def _get_current_seconds() -> float:
-            if scale_widget is not None:
-                try:
-                    return float(scale_widget.get())
-                except Exception:
-                    pass
-            for attr in ("current_sec", "playhead_sec", "elapsed_sec"):
-                val = getattr(self, attr, None)
-                if isinstance(val, (int, float)):
-                    return float(val)
-            return 0.0
+        def _get_max_duration() -> float:
+            man = getattr(self, "manifest", None) or {}
+            cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
+            mx = float(man.get("duration_sec") or 0.0)
+            if cues and isinstance(cues[-1], dict):
+                mx = max(mx, float(cues[-1].get("end_sec", cues[-1].get("start_sec", 0.0)) or 0.0))
+            raw_list = getattr(_acc, "LAST_RAW_SRT_CUES", None) or []
+            if raw_list:
+                mx = max(mx, float(raw_list[-1]["end_sec"]))
+            return max(135.0, mx)
 
-        def _is_clock_playing() -> bool:
+        def _native_is_playing() -> bool:
             for attr in ("is_playing", "playing", "_playing"):
                 val = getattr(self, attr, None)
-                if isinstance(val, bool):
-                    return val
-            if _find_widget(self.root, _tk.Button, "Pause") is not None:
+                if isinstance(val, bool) and val:
+                    return True
+            if _find_any_button(self.root, "Pause") is not None:
                 return True
-            return self._fallback_playing
+            return False
+
+        def _is_clock_playing() -> bool:
+            return self._master_playing or _native_is_playing()
+
+        def _get_current_seconds() -> float:
+            if self._master_playing:
+                return min(_get_max_duration(), self._master_base_sec + (_time.monotonic() - self._master_wall_t0))
+            sc = _get_scale()
+            if sc is not None:
+                try:
+                    val = float(sc.get())
+                    if abs(val - self._master_base_sec) > 1.5 and self._master_base_sec > 0:
+                        return self._master_base_sec
+                    return val
+                except Exception:
+                    pass
+            return self._master_base_sec
+
+        def _push_time_to_native_ui(t_clamped: float) -> None:
+            dur = max(_get_max_duration(), t_clamped + 30.0)
+            for d_attr in ("duration_sec", "total_sec", "max_sec"):
+                if hasattr(self, d_attr):
+                    try:
+                        setattr(self, d_attr, dur)
+                    except Exception:
+                        pass
+            for attr in ("current_sec", "playhead_sec", "elapsed_sec", "pos_sec"):
+                if hasattr(self, attr):
+                    try:
+                        setattr(self, attr, t_clamped)
+                    except Exception:
+                        pass
+            for attr in ("scrub_var", "time_var", "clock_var", "pos_var", "timeline_var"):
+                v = getattr(self, attr, None)
+                if v is not None and hasattr(v, "set"):
+                    try:
+                        v.set(t_clamped)
+                    except Exception:
+                        pass
+            sc = _get_scale()
+            if sc is not None:
+                try:
+                    if float(sc.cget("to")) < dur:
+                        sc.configure(to=dur)
+                    sc.set(t_clamped)
+                except Exception:
+                    pass
+            for mname in ("_on_scrub", "on_scrub", "_on_slider", "_apply_timecode", "_update_clock", "seek_to"):
+                fn = getattr(self, mname, None)
+                if callable(fn):
+                    try:
+                        fn(t_clamped)
+                        break
+                    except Exception:
+                        pass
 
         def _sync_visualizer_lifecycle(now_playing: bool) -> None:
             mode = self.viz_mode_var.get()
@@ -1440,7 +1489,6 @@ def _install_op_spell_ui():
                     _ars.deactivate_rainmeter_hud()
                     self._rainmeter_active = False
                 return
-
             want_full = mode in ("FULLSCREEN_DECK", "RAINMETER_BOTH")
             if now_playing or self._viz_manual_preview:
                 if mode != "OFF" or self._viz_manual_preview:
@@ -1455,55 +1503,56 @@ def _install_op_spell_ui():
                     _ars.deactivate_rainmeter_hud()
                     self._rainmeter_active = False
 
-        def _ensure_clock_playing() -> None:
-            if not _is_clock_playing():
-                play_btn = _find_widget(self.root, _tk.Button, "Play")
-                if play_btn is not None:
+        def set_master_playback(play_state: bool) -> None:
+            cur = _get_current_seconds()
+            self._master_base_sec = cur
+            self._master_wall_t0 = _time.monotonic()
+            self._master_playing = bool(play_state)
+            # Sync native Play/Pause button if present, then re-lock our playhead so native Play never resets to 00:00:00!
+            if play_state and not _native_is_playing():
+                pbtn = _find_any_button(self.root, "Play")
+                if pbtn is not None:
                     try:
-                        play_btn.invoke()
+                        pbtn.invoke()
                     except Exception:
-                        self._fallback_playing = True
-                        self._fallback_media_t0 = _get_current_seconds()
-                        self._fallback_wall_t0 = _time.monotonic()
-                else:
-                    self._fallback_playing = True
-                    self._fallback_media_t0 = _get_current_seconds()
-                    self._fallback_wall_t0 = _time.monotonic()
-            _sync_visualizer_lifecycle(True)
+                        pass
+                _push_time_to_native_ui(cur)
+            elif (not play_state) and _native_is_playing():
+                ubtn = _find_any_button(self.root, "Pause")
+                if ubtn is not None:
+                    try:
+                        ubtn.invoke()
+                    except Exception:
+                        pass
+            _sync_visualizer_lifecycle(self._master_playing)
+
+        def toggle_master_playback() -> None:
+            set_master_playback(not _is_clock_playing())
+
+        self.toggle_master_playback = toggle_master_playback
+        self.set_master_playback = set_master_playback
+
+        self._viz_widget = _avw.AetherVisualizerWidget(
+            self.root,
+            on_manual_close=lambda: setattr(self, "_viz_manual_preview", False),
+            on_toggle_play=toggle_master_playback,
+        )
 
         def _seek_to_seconds(target_sec: float, reason: str = "", autoplay: bool = False):
             t_clamped = max(0.0, float(target_sec))
-            for attr in ("scrub_var", "time_var", "clock_var", "pos_var", "timeline_var"):
-                v = getattr(self, attr, None)
-                if v is not None and hasattr(v, "set"):
-                    try:
-                        v.set(t_clamped)
-                    except Exception:
-                        pass
-            if scale_widget is not None:
-                try:
-                    hi = float(scale_widget.cget("to"))
-                    if t_clamped > hi:
-                        scale_widget.configure(to=max(t_clamped + 30.0, hi))
-                    scale_widget.set(t_clamped)
-                    cmd = scale_widget.cget("command")
-                    if cmd:
-                        self.root.tk.call(cmd, str(t_clamped))
-                except Exception:
-                    pass
-            for mname in ("_on_scrub", "on_scrub", "_apply_timecode", "_update_clock", "seek_to"):
-                fn = getattr(self, mname, None)
-                if callable(fn):
-                    try:
-                        fn(t_clamped)
-                        break
-                    except Exception:
-                        pass
-            if self._fallback_playing:
-                self._fallback_media_t0 = t_clamped
-                self._fallback_wall_t0 = _time.monotonic()
+            self._master_base_sec = t_clamped
+            self._master_wall_t0 = _time.monotonic()
+            _push_time_to_native_ui(t_clamped)
             if autoplay:
-                _ensure_clock_playing()
+                set_master_playback(True)
+            # Immediately dispatch exact lighting frame at the snapped timestamp!
+            snap = _active_cue_snapshot(t_clamped)
+            _ahb.dispatch_live_cinema_frame(
+                snap["lifx_hsbk"], snap["primary"], snap["secondary"], snap["stick"], fade_ms=350, force=True
+            )
+            self._viz_widget.update_telemetry(
+                mic_lvl=self._acoustic_ear.mic_level, playing=_is_clock_playing(), cur_sec=t_clamped, **snap
+            )
             hh = int(t_clamped // 3600)
             mm = int((t_clamped % 3600) // 60)
             ss = int(t_clamped % 60)
@@ -1513,8 +1562,14 @@ def _install_op_spell_ui():
                 if hasattr(self, "status_var"):
                     self.status_var.set(msg)
 
+        self.seek_to_seconds_master = _seek_to_seconds
+
         def _active_cue_snapshot(cur_sec: float) -> dict:
             man = getattr(self, "manifest", None) or {}
+            if man and id(man) != self._escalated_manifest_id and hasattr(_acc, "escalate_manifest_dramatic_cues"):
+                _acc.escalate_manifest_dramatic_cues(man)
+                self._escalated_manifest_id = id(man)
+
             cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
             states_map = man.get("states") or man.get("profiles") or getattr(_acc, "ARCHETYPE_PROFILES", {}) or {}
             active_c = {}
@@ -1530,25 +1585,46 @@ def _install_op_spell_ui():
                     active_c = c
 
             state_id = str(active_c.get("state") or active_c.get("archetype") or "ABYSSAL_ISOLATION")
+            # Live speaker crash/alarm spike override while playing!
+            now_mono = _time.monotonic()
+            if _is_clock_playing() and now_mono < self._acoustic_hazard_until:
+                state_id = "HULL_HAZARD"
+
             prof = states_map.get(state_id) if isinstance(states_map, dict) else None
             if not isinstance(prof, dict):
                 prof = {}
+
             pri = str(active_c.get("phosphor_primary") or prof.get("phosphor_primary") or "#00D8FF")
             sec = str(active_c.get("phosphor_secondary") or prof.get("phosphor_secondary") or "#0077B6")
             stk = str(active_c.get("stick_rgb") or prof.get("stick_rgb") or pri)
-            hsbk = active_c.get("lifx_hsbk") or prof.get("lifx_hsbk") or [204, 85, 18, 3500]
-            bri = int(hsbk[2]) if isinstance(hsbk, (list, tuple)) and len(hsbk) >= 3 else 18
+            hsbk = list(active_c.get("lifx_hsbk") or prof.get("lifx_hsbk") or [204, 85, 18, 3500])
             hdr = str(active_c.get("hud_header") or prof.get("hud_header") or state_id)
+            fade_ms = int(active_c.get("fade_ms") or prof.get("fade_ms") or 550)
 
-            # Pull exact spoken line + [SDH] tags from raw SRT cues if available
+            # Live Klaxon Strobe Pulse during HULL_HAZARD so crane crash & bulkhead alarms VISIBLY FLASH on camera!
+            if state_id == "HULL_HAZARD":
+                klaxon_phase = int(now_mono / 0.52) % 2
+                if klaxon_phase == 0:
+                    hsbk = [4, 98, 46, 2400]
+                    pri, sec, stk = "#FF1414", "#FF6A00", "#FF0800"
+                else:
+                    hsbk = [20, 96, 28, 2200]
+                    pri, sec, stk = "#FF6A00", "#FF1414", "#FF7B00"
+                fade_ms = 240
+
+            bri = int(hsbk[2]) if len(hsbk) >= 3 else 18
+
             dlg = str(active_c.get("text") or active_c.get("sample_text") or active_c.get("dialogue") or "")
             raw_list = getattr(_acc, "LAST_RAW_SRT_CUES", None) or []
             for rc in raw_list:
-                if rc["start_sec"] <= cur_sec <= (rc["end_sec"] + 0.8):
+                if rc["start_sec"] <= cur_sec <= (rc["end_sec"] + 1.2):
                     dlg = rc["text"]
                     break
+                    
             sdh = _aas.extract_sdh_tags(dlg)
-            clean_dlg = re.sub(r"<[^>]+>", "", dlg).replace("\n", " ").strip()
+            if state_id == "HULL_HAZARD" and not sdh:
+                sdh = ["HULL HAZARD // KLAXON ALERT"]
+            clean_dlg = _re.sub(r"<[^>]+>", "", dlg).replace("\n", " ").strip()
 
             hh = int(cur_sec // 3600)
             mm = int((cur_sec % 3600) // 60)
@@ -1560,27 +1636,18 @@ def _install_op_spell_ui():
                 "primary": pri,
                 "secondary": sec,
                 "stick": stk,
+                "lifx_hsbk": hsbk,
+                "fade_ms": fade_ms,
                 "bri_pct": bri,
                 "dialogue": clean_dlg or "Monitoring dark-room chiaroscuro envelope...",
                 "sdh_tags": sdh,
             }
 
-        import re
-
         def _on_audio_env(env: dict):
             if getattr(self, "_closing_studio", False):
                 return
-            try:
-                bri = int(env.get("bri_pct", 18))
-                punch = bool(env.get("transient", False))
-                go2 = getattr(_ahb, "_GO2_HID_SINGLETON", None)
-                if go2 is not None:
-                    if punch:
-                        go2.set_color(255, 64, 0, min(100, bri * 2))
-                    else:
-                        go2.set_color(0, 190, 255, min(95, bri + 35))
-            except Exception:
-                pass
+            if bool(env.get("transient")) and _is_clock_playing():
+                self._acoustic_hazard_until = _time.monotonic() + 2.1
 
         self._audio_mon = _aar.AudioReactiveMonitor(on_envelope=_on_audio_env)
 
@@ -1606,9 +1673,12 @@ def _install_op_spell_ui():
         )
 
         def _refresh_ear_grammar():
+            man = getattr(self, "manifest", None) or {}
+            if man and id(man) != self._escalated_manifest_id and hasattr(_acc, "escalate_manifest_dramatic_cues"):
+                _acc.escalate_manifest_dramatic_cues(man)
+                self._escalated_manifest_id = id(man)
             raw_cues = getattr(_acc, "LAST_RAW_SRT_CUES", None) or []
             raw_sig = getattr(_acc, "LAST_RAW_SRT_SIG", "")
-            man = getattr(self, "manifest", None) or {}
             man_cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
             chosen = raw_cues if len(raw_cues) >= len(man_cues) and raw_cues else man_cues
             sig = raw_sig if (chosen is raw_cues and raw_sig) else f"man:{man.get('movie_title','')}:{len(man_cues)}"
@@ -1653,18 +1723,17 @@ def _install_op_spell_ui():
         except Exception:
             pass
 
-        copy_btn = _find_widget(self.root, _tk.Button, "Copy Prompt")
-        paste_btn = _find_widget(self.root, _tk.Button, "Paste & Apply")
+        copy_btn = _find_any_button(self.root, "Copy Prompt")
+        paste_btn = _find_any_button(self.root, "Paste & Apply")
 
         if copy_btn is not None:
             parent = copy_btn.master
-
             v16_bar = _tk.Frame(parent, bg="#071510", highlightbackground="#38FF7A", highlightthickness=1, padx=8, pady=6)
             hdr_row = _tk.Frame(v16_bar, bg="#071510")
             hdr_row.pack(fill="x")
             _tk.Label(
                 hdr_row,
-                text="AIR-GAP MIC DIALOGUE AUTO-SYNC  +  AUTO-RUN VISUALIZER HUD:",
+                text="AIR-GAP MIC AUTO-SYNC  +  FULLSCREEN SEAFLOOR HUD  +  F9 MASTER PLAY:",
                 bg="#071510", fg="#38FF7A", font=("Segoe UI", 8, "bold"), anchor="w",
             ).pack(side="left")
             lbl_lvl = _tk.Label(
@@ -1672,7 +1741,6 @@ def _install_op_spell_ui():
             )
             lbl_lvl.pack(side="right")
 
-            # Row 1: Mic Auto-Sync Toggle + Live Phrase Readout
             ear_row = _tk.Frame(v16_bar, bg="#071510")
             ear_row.pack(fill="x", pady=(3, 3))
             btn_ear = _tk.Button(
@@ -1697,13 +1765,12 @@ def _install_op_spell_ui():
                 font=("Consolas", 8), anchor="w", padx=6, pady=3,
             ).pack(side="left", fill="x", expand=True)
 
-            # Row 2: RADIO BUTTONS FOR AUTO-LAUNCHING VISUALIZER DURING MOVIE PLAYBACK!
             viz_row = _tk.Frame(v16_bar, bg="#091D16", padx=6, pady=3)
             viz_row.pack(fill="x", pady=(1, 4))
             _tk.Label(
-                viz_row, text="RUN VISUALIZER ON PLAY:",
+                viz_row, text="ON PLAY:",
                 bg="#091D16", fg="#00D8FF", font=("Consolas", 8, "bold"),
-            ).pack(side="left", padx=(0, 6))
+            ).pack(side="left", padx=(0, 4))
 
             def _on_viz_radio_change():
                 _sync_visualizer_lifecycle(_is_clock_playing())
@@ -1720,7 +1787,7 @@ def _install_op_spell_ui():
                     bg="#091D16", fg="#F0F6FC", selectcolor="#051018",
                     activebackground="#091D16", activeforeground="#38FF7A",
                     font=("Segoe UI", 8, "bold"), cursor="hand2",
-                ).pack(side="left", padx=(0, 6))
+                ).pack(side="left", padx=(0, 5))
 
             def _toggle_preview_hud():
                 if self._viz_widget.visible:
@@ -1728,14 +1795,13 @@ def _install_op_spell_ui():
                     self._viz_widget.hide()
                 else:
                     self._viz_manual_preview = True
-                    self._viz_widget.show()
+                    self._viz_widget.show(fullscreen=(self.viz_mode_var.get() != "WIDGET"))
 
             _tk.Button(
                 viz_row, text="Fullscreen Deck (F11)", command=_toggle_preview_hud,
                 bg="#133246", fg="#8CEBFF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=1, cursor="hand2",
             ).pack(side="right")
 
-            # Row 3: Manual Timecode / Phrase Snap + Micro-Nudge
             sync_row = _tk.Frame(v16_bar, bg="#071510")
             sync_row.pack(fill="x", pady=(1, 3))
             ent_sync = _tk.Entry(
@@ -1757,72 +1823,23 @@ def _install_op_spell_ui():
                 bg="#00D8FF", fg="#051018", relief="flat", font=("Segoe UI", 8, "bold"), padx=8, cursor="hand2",
             ).pack(side="left", padx=(0, 3))
             _tk.Button(
+                sync_row, text="PLAY / PAUSE (F9)", command=toggle_master_playback,
+                bg="#38FF7A", fg="#041509", relief="flat", font=("Segoe UI", 8, "bold"), padx=8, cursor="hand2",
+            ).pack(side="left", padx=(0, 3))
+            _tk.Button(
                 sync_row, text="-0.5s",
                 command=lambda: _seek_to_seconds(max(0.0, _get_current_seconds() - 0.5), "Nudged -0.5s"),
-                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
+                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=5, cursor="hand2",
             ).pack(side="left", padx=(0, 2))
             _tk.Button(
                 sync_row, text="+0.5s",
                 command=lambda: _seek_to_seconds(_get_current_seconds() + 0.5, "Nudged +0.5s"),
-                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
+                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=5, cursor="hand2",
             ).pack(side="left")
 
-            # Row 4: Beat Fallback + Spatial Curve + Rainmeter Export
-            rm_row = _tk.Frame(v16_bar, bg="#071510")
-            rm_row.pack(fill="x", pady=(1, 0))
-            btn_audio = _tk.Button(
-                rm_row, text="Beat Fallback: OFF",
-                bg="#182232", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=2, cursor="hand2",
-            )
-
-            def _toggle_audio():
-                if self._audio_mon.running:
-                    self._audio_mon.stop()
-                    btn_audio.configure(text="Beat Fallback: OFF", bg="#182232", fg="#C9D1D9")
-                else:
-                    self._audio_mon.start()
-                    btn_audio.configure(text="Beat Fallback: LIVE", bg="#143D25", fg="#38FF7A")
-
-            btn_audio.configure(command=_toggle_audio)
-            btn_audio.pack(side="left", padx=(0, 4))
-
-            _SPATIAL_PRESETS = [
-                ("Curve: S-Curve 0ms", 0, "CINEMA_S_CURVE"),
-                ("Wave: 140ms S-Curve", 140, "CINEMA_S_CURVE"),
-                ("Wave: 260ms P31-CRT", 260, "CRT_PHOSPHOR_DECAY"),
-                ("Curve: Tactical Snap", 60, "TACTICAL_SNAP"),
-            ]
-            self._sp_idx = 0
-            btn_spatial = _tk.Button(
-                rm_row, text=_SPATIAL_PRESETS[0][0],
-                bg="#182232", fg="#00D8FF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=2, cursor="hand2",
-            )
-
-            def _cycle_spatial():
-                self._sp_idx = (self._sp_idx + 1) % len(_SPATIAL_PRESETS)
-                lbl, ms, crv = _SPATIAL_PRESETS[self._sp_idx]
-                _ahb.SPATIAL_SCHEDULER.configure(spread_ms=ms, curve_name=crv)
-                btn_spatial.configure(text=lbl)
-
-            btn_spatial.configure(command=_cycle_spatial)
-            btn_spatial.pack(side="left", padx=(0, 4))
-
-            def _export_rmskin():
-                inc_p = _Path.cwd() / "abyss_cue_bridge.inc"
-                _ars.apply_custom_skin_to_rainmeter(self._viz_widget.skin, bridge_inc_path=inc_p, activate=True)
-                res = _ars.install_or_export_rainmeter_hud(bridge_inc_path=inc_p)
-                if hasattr(self, "status_var"):
-                    self.status_var.set(f"Rainmeter HUD Activated & .rmskin exported -> {res['rmskin_path']}")
-
-            _tk.Button(
-                rm_row, text="Rainmeter .rmskin", command=_export_rmskin,
-                bg="#271433", fg="#E8B4FF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=2, cursor="hand2",
-            ).pack(side="left")
-
-            # --- ANY-MOVIE OP SPELL + AI VISUALIZER SKIN DESIGNER BAR ---
             box = _tk.Frame(parent, bg="#0D141F", highlightbackground="#00D8FF", highlightthickness=1, padx=8, pady=6)
             _tk.Label(
-                box, text="TARGET FILM / SHOW (AI DESIGNS BOTH ROOM PALETTE + CUSTOM VISUALIZER HUD SKIN):",
+                box, text="TARGET FILM / SHOW (AI DESIGNS BOTH ROOM PALETTE + SEAFLOOR/CYBERDECK HUD SKIN):",
                 bg="#0D141F", fg="#00D8FF", font=("Segoe UI", 8, "bold"), anchor="w",
             ).pack(fill="x")
             row_in = _tk.Frame(box, bg="#0D141F")
@@ -1836,7 +1853,6 @@ def _install_op_spell_ui():
                 row_in, text="X", command=lambda: (self.op_movie_var.set(""), self.op_vibe_var.set(""), ent_movie.focus_set()),
                 bg="#1C2433", fg="#9AA5B8", relief="flat", padx=6, cursor="hand2",
             ).pack(side="right")
-
             ent_vibe = _tk.Entry(
                 box, textvariable=self.op_vibe_var, bg="#070A0F", fg="#38FF7A",
                 insertbackground="#38FF7A", relief="flat", font=("Consolas", 8),
@@ -1862,15 +1878,12 @@ def _install_op_spell_ui():
                 self.root.clipboard_append(spell)
                 self.root.update()
                 if hasattr(self, "status_var"):
-                    self.status_var.set(
-                        f"Copied OP Colorist + Visualizer Skin Prompt for '{typed or man.get('movie_title') or 'Film'}'!"
-                    )
+                    self.status_var.set(f"Copied OP Colorist + Visualizer Skin Prompt for '{typed or man.get('movie_title') or 'Film'}'!")
 
             copy_btn.configure(command=_on_copy_op_spell)
 
         if paste_btn is not None:
             _orig_paste_cmd = paste_btn.cget("command")
-
             def _on_paste_op_palette():
                 try:
                     raw = self.root.clipboard_get()
@@ -1890,15 +1903,11 @@ def _install_op_spell_ui():
                     return
                 if _orig_paste_cmd:
                     self.root.tk.call(_orig_paste_cmd)
-                if hasattr(self, "status_var"):
-                    self.status_var.set(
-                        f"Applied AI Palette + Visualizer Skin '{self._viz_widget.skin['skin_title']}' ({self._viz_widget.skin['geometry_style']})!"
-                    )
-
             paste_btn.configure(command=_on_paste_op_palette)
 
         _refresh_ear_grammar()
         self._acoustic_ear.start()
+        self._audio_mon.start()
 
         def _poll_loop():
             if getattr(self, "_closing_studio", False):
@@ -1911,23 +1920,25 @@ def _install_op_spell_ui():
                     _sync_visualizer_lifecycle(now_playing)
 
                 lvl = self._acoustic_ear.mic_level if self._acoustic_ear.running else 0
+                if now_playing and lvl >= 52:
+                    # Loud crash/alarm spike on speakers triggers 2.0s HULL_HAZARD flash even in unsubtitled SFX shots!
+                    self._acoustic_hazard_until = _time.monotonic() + 2.0
+
                 if copy_btn is not None:
                     bars = "|" * min(8, max(0, lvl // 8))
                     lbl_lvl.configure(text=f"MIC: {lvl:02d}% {bars:<8}")
 
-                if self._fallback_playing:
-                    nxt = self._fallback_media_t0 + (_time.monotonic() - self._fallback_wall_t0)
-                    _seek_to_seconds(nxt)
-
                 cur_s = _get_current_seconds()
+                if self._master_playing:
+                    _push_time_to_native_ui(cur_s)
+
                 snap = _active_cue_snapshot(cur_s)
                 self._viz_widget.update_telemetry(mic_lvl=lvl, playing=now_playing, cur_sec=cur_s, **snap)
 
-                # Forward live stick accent hex to GibsonSuite LampArray UDP :9881 when color changes
-                stk_hex = snap.get("stick", "#00D8FF")
-                if stk_hex != self._last_lamparray_hex and hasattr(_ahb, "forward_gibson_lamparray_udp"):
-                    self._last_lamparray_hex = stk_hex
-                    _ahb.forward_gibson_lamparray_udp(_hex_to_rgb_tuple(stk_hex))
+                # Drive physical LIFX Wi-Fi subnet + Go 2 HID thumbsticks in real time!
+                _ahb.dispatch_live_cinema_frame(
+                    snap["lifx_hsbk"], snap["primary"], snap["secondary"], snap["stick"], fade_ms=snap["fade_ms"]
+                )
 
                 man = getattr(self, "manifest", None) or {}
                 mt = str(man.get("movie_title") or "").strip()
@@ -1936,16 +1947,14 @@ def _install_op_spell_ui():
                     if "demo" not in mt.lower():
                         cleaned_t = _acc.clean_release_movie_title(mt) or mt
                         self.op_movie_var.set(cleaned_t)
-                        if "abyss" not in cleaned_t.lower():
-                            self._viz_widget.apply_skin(None, movie_title=cleaned_t)
             except Exception:
                 pass
             try:
-                self.root.after(220, _poll_loop)
+                self.root.after(180, _poll_loop)
             except Exception:
                 pass
 
-        self.root.after(300, _poll_loop)
+        self.root.after(250, _poll_loop)
 
     AetherCinemaApp.__init__ = _patched_init
 

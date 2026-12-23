@@ -1271,6 +1271,118 @@ def build_op_colorist_spell(
 build_ai_colorist_prompt = build_op_colorist_spell
 # === END AETHER OP SPELL v1.4.2 ===
 
+# === BEGIN AETHER CRASH & ACTION ESCALATOR v1.7.1 ===
+import re as _ae_re
+
+_HAZARD_RE = _ae_re.compile(
+    r"\b(crane|breach|flood|flooding|alarm|klaxon|explosion|explode|evacuate|emergency|mayday|"
+    r"bulkhead|seal it|hatch|losing power|hull|impact|crash|crashing|dragging|umbilical|coming down|"
+    r"going down|get out|watch out|look out|hold on|hang on|brace|fire|leak|leaking|drown|pressure|"
+    r"compartment|benthic|topside|hurricane|storm|warning|critical|alert|danger|overload|die|dead)\b",
+    _ae_re.IGNORECASE,
+)
+_TACTICAL_RE = _ae_re.compile(
+    r"\b(rig|sub|submersible|cab|cable|winch|sonar|radar|ping|depth|trench|edge|drop|dropping|"
+    r"wind|knots|waves|move|hurry|fast|now|quick|cut|disconnect|power|generator|console|helm)\b",
+    _ae_re.IGNORECASE,
+)
+_BIOLUM_RE = _ae_re.compile(
+    r"\b(glow|glowing|violet|purple|biolum|tentacle|pseudopod|water column|window|beautiful|"
+    r"angel|alien|nti|mothership|ark|light|shimmer|miracle|breathe|liquid)\b",
+    _ae_re.IGNORECASE,
+)
+
+_STATE_DEFAULTS_V171 = {
+    "HULL_HAZARD": {
+        "hud_header": "DEEP CORE // CRANE IMPACT ALERT",
+        "lifx_hsbk": [6, 98, 45, 2400],
+        "phosphor_primary": "#FF1E1E",
+        "phosphor_secondary": "#FF7B00",
+        "stick_rgb": "#FF1100",
+        "fade_ms": 220,
+    },
+    "TACTICAL_SUBMERSIBLE": {
+        "hud_header": "BENTHIC // UMBILICAL STRAIN",
+        "lifx_hsbk": [24, 94, 33, 2700],
+        "phosphor_primary": "#FF6A00",
+        "phosphor_secondary": "#FFB000",
+        "stick_rgb": "#FF4500",
+        "fade_ms": 480,
+    },
+    "BIOLUM_CONTACT": {
+        "hud_header": "NTI // BIOLUMINESCENT CONTACT",
+        "lifx_hsbk": [288, 86, 38, 4400],
+        "phosphor_primary": "#E040FB",
+        "phosphor_secondary": "#00E5FF",
+        "stick_rgb": "#E040FB",
+        "fade_ms": 900,
+    },
+}
+
+
+def escalate_manifest_dramatic_cues(manifest: dict | None) -> dict:
+    '''Upgrades plain non-SDH movie .SRT manifests so action/crash sequences (like The Abyss 00:43:55
+    crane crash) escalate to Amber/Red Alert and bridge short SFX gaps without dropping back to blue!
+    '''
+    if not isinstance(manifest, dict):
+        return {}
+    cues = manifest.get("cues") or manifest.get("timeline") or manifest.get("scenes") or []
+    if not isinstance(cues, list) or not cues:
+        return manifest
+
+    states_map = manifest.setdefault("states", {})
+    for k, v in _STATE_DEFAULTS_V171.items():
+        states_map.setdefault(k, dict(v))
+
+    def _apply_st(cue_dict: dict, st_key: str) -> None:
+        prof = states_map.get(st_key) or _STATE_DEFAULTS_V171[st_key]
+        cue_dict["state"] = st_key
+        cue_dict["archetype"] = st_key
+        cue_dict["hud_header"] = prof.get("hud_header", st_key)
+        cue_dict["lifx_hsbk"] = list(prof.get("lifx_hsbk", [8, 96, 44, 2400]))
+        cue_dict["phosphor_primary"] = prof.get("phosphor_primary", "#FF1E1E")
+        cue_dict["phosphor_secondary"] = prof.get("phosphor_secondary", "#FF7B00")
+        cue_dict["stick_rgb"] = prof.get("stick_rgb", "#FF1100")
+        cue_dict["fade_ms"] = prof.get("fade_ms", 300)
+
+    for c in cues:
+        if not isinstance(c, dict):
+            continue
+        cur_st = str(c.get("state") or c.get("archetype") or "ABYSSAL_ISOLATION").upper()
+        txt = " ".join(str(c.get(k) or "") for k in ("text", "sample_text", "dialogue")).strip()
+        if not txt:
+            continue
+        shout = (txt.count("!") >= 2) or (len(txt) >= 8 and txt.isupper())
+        if _HAZARD_RE.search(txt) or (shout and _TACTICAL_RE.search(txt)):
+            _apply_st(c, "HULL_HAZARD")
+        elif _BIOLUM_RE.search(txt) and cur_st in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY"):
+            _apply_st(c, "BIOLUM_CONTACT")
+        elif (_TACTICAL_RE.search(txt) or shout) and cur_st in ("ABYSSAL_ISOLATION", "COMMAND_TELEMETRY"):
+            _apply_st(c, "TACTICAL_SUBMERSIBLE")
+
+    # Bridge short unsubtitled SFX crash gaps (<22s) so lights stay in Red Alert / Amber while the crane crashes!
+    for idx in range(len(cues) - 1):
+        c_cur = cues[idx]
+        c_nxt = cues[idx + 1]
+        if not isinstance(c_cur, dict) or not isinstance(c_nxt, dict):
+            continue
+        st_cur = str(c_cur.get("state") or c_cur.get("archetype") or "")
+        st_nxt = str(c_nxt.get("state") or c_nxt.get("archetype") or "")
+        en_cur = float(c_cur.get("end_sec", c_cur.get("end", 0.0)) or 0.0)
+        st_next_t = float(c_nxt.get("start_sec", c_nxt.get("start", en_cur)) or en_cur)
+        if st_cur in ("HULL_HAZARD", "TACTICAL_SUBMERSIBLE") and 0.0 < (st_next_t - en_cur) <= 22.0:
+            c_cur["end_sec"] = st_next_t
+            if "end" in c_cur:
+                c_cur["end"] = st_next_t
+            # Momentum carry: single calm line sandwiched inside an active crash cluster inherits Tactical Amber
+            if idx + 2 < len(cues) and st_nxt == "ABYSSAL_ISOLATION":
+                st_after = str(cues[idx + 2].get("state") or cues[idx + 2].get("archetype") or "")
+                if st_after in ("HULL_HAZARD", "TACTICAL_SUBMERSIBLE"):
+                    _apply_st(c_nxt, "HULL_HAZARD" if st_cur == "HULL_HAZARD" else "TACTICAL_SUBMERSIBLE")
+
+    return manifest
+# === END AETHER CRASH & ACTION ESCALATOR v1.7.1 ===
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
