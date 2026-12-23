@@ -1390,7 +1390,7 @@ def _install_op_spell_ui():
         self.prime_sync_var = _tk.StringVar(value="")
         self.mic_hud_var = _tk.StringVar(value="Mic Ear: Indexing .SRT dialogue...")
         # Radio Selector: "OFF" | "WIDGET" | "RAINMETER_BOTH" (defaults to WIDGET so playing auto-launches HUD!)
-        self.viz_mode_var = _tk.StringVar(value="WIDGET")
+        self.viz_mode_var = _tk.StringVar(value="FULLSCREEN_DECK")
         self._viz_manual_preview = False
         self._was_playing_prev = False
         self._rainmeter_active = False
@@ -1404,6 +1404,7 @@ def _install_op_spell_ui():
         self._viz_widget = _avw.AetherVisualizerWidget(
             self.root,
             on_manual_close=lambda: setattr(self, "_viz_manual_preview", False),
+            on_toggle_play=lambda: (_find_widget(self.root, _tk.Button, "Pause") or _find_widget(self.root, _tk.Button, "Play")).invoke() if (_find_widget(self.root, _tk.Button, "Pause") or _find_widget(self.root, _tk.Button, "Play")) else None,
         )
 
         scale_widget = _find_scale(self.root)
@@ -1440,9 +1441,10 @@ def _install_op_spell_ui():
                     self._rainmeter_active = False
                 return
 
+            want_full = mode in ("FULLSCREEN_DECK", "RAINMETER_BOTH")
             if now_playing or self._viz_manual_preview:
-                if mode in ("WIDGET", "RAINMETER_BOTH") or self._viz_manual_preview:
-                    self._viz_widget.show()
+                if mode != "OFF" or self._viz_manual_preview:
+                    self._viz_widget.show(fullscreen=(want_full or self._viz_manual_preview))
                 if mode == "RAINMETER_BOTH" and not self._rainmeter_active:
                     _ars.apply_custom_skin_to_rainmeter(self._viz_widget.skin, bridge_inc_path=inc_p, activate=True)
                     self._rainmeter_active = True
@@ -1708,8 +1710,9 @@ def _install_op_spell_ui():
 
             for r_lbl, r_val in (
                 ("Off", "OFF"),
-                ("P31 HUD Widget", "WIDGET"),
-                ("Rainmeter + Widget", "RAINMETER_BOTH"),
+                ("Fullscreen Seafloor Deck", "FULLSCREEN_DECK"),
+                ("Corner HUD", "WIDGET"),
+                ("Full + Rainmeter", "RAINMETER_BOTH"),
             ):
                 _tk.Radiobutton(
                     viz_row, text=r_lbl, variable=self.viz_mode_var, value=r_val,
@@ -1728,7 +1731,7 @@ def _install_op_spell_ui():
                     self._viz_widget.show()
 
             _tk.Button(
-                viz_row, text="Pop HUD Now", command=_toggle_preview_hud,
+                viz_row, text="Fullscreen Deck (F11)", command=_toggle_preview_hud,
                 bg="#133246", fg="#8CEBFF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=1, cursor="hand2",
             ).pack(side="right")
 
@@ -1918,7 +1921,7 @@ def _install_op_spell_ui():
 
                 cur_s = _get_current_seconds()
                 snap = _active_cue_snapshot(cur_s)
-                self._viz_widget.update_telemetry(mic_lvl=lvl, playing=now_playing, **snap)
+                self._viz_widget.update_telemetry(mic_lvl=lvl, playing=now_playing, cur_sec=cur_s, **snap)
 
                 # Forward live stick accent hex to GibsonSuite LampArray UDP :9881 when color changes
                 stk_hex = snap.get("stick", "#00D8FF")
