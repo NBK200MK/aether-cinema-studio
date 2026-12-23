@@ -978,6 +978,34 @@ def main(argv: list[str] | None = None) -> int:
 # === BEGIN AETHER OP SPELL v1.4.2 ===
 import json as _op_json
 import re as _op_re
+import aether_acoustic_sync as _aas_tap
+import aether_visualizer_widget as _avw_tap
+
+LAST_RAW_SRT_CUES: list[dict] = []
+LAST_RAW_SRT_SIG: str = ""
+LAST_VISUALIZER_SKIN: dict = dict(_avw_tap.DEFAULT_VISUALIZER_SKIN)
+
+
+def _tap_capture_srt_args(args, kwargs) -> None:
+    global LAST_RAW_SRT_CUES, LAST_RAW_SRT_SIG
+    for val in list(args) + list(kwargs.values()):
+        if isinstance(val, str) and "-->" in val and len(val) > 40:
+            cues = _aas_tap.parse_raw_srt_cues(val)
+            if cues:
+                LAST_RAW_SRT_CUES = cues
+                LAST_RAW_SRT_SIG = f"{len(cues)}:{cues[0]['start_sec']}:{cues[-1]['end_sec']}"
+                break
+
+
+for _fn_name, _fn_obj in list(globals().items()):
+    if callable(_fn_obj) and not _fn_name.startswith("_") and getattr(_fn_obj, "__module__", "") == __name__:
+        if any(k in _fn_name.lower() for k in ("compile", "parse", "srt", "manifest")):
+            def _make_wrapper(_orig):
+                def _wrapped(*a, **kw):
+                    _tap_capture_srt_args(a, kw)
+                    return _orig(*a, **kw)
+                return _wrapped
+            globals()[_fn_name] = _make_wrapper(_fn_obj)
 
 _JUNK_TOKENS = _op_re.compile(
     r"\b(2160p|1080p|720p|480p|4k|uhd|bluray|blu-ray|brrip|bdrip|web-dl|webrip|hdrip|dvdrip|remux|"
@@ -999,49 +1027,37 @@ _EXPECTED_ARCHETYPES = (
 
 
 def find_sync_target_seconds(manifest: dict | None, query: str) -> tuple[float | None, str]:
-    '''Prime Video / Streaming instant sync helper: accepts either a timestamp
-    ('01:04:15', '12:30', '95') OR spoken subtitle keywords ('water', 'breach', 'coffey')
-    and returns (target_seconds, matched_summary).
-    '''
     q = str(query or "").strip()
     if not q:
-        return None, "Enter a Prime Video timecode (e.g. 01:04:12) or 2 words of dialogue."
-    # Check HH:MM:SS or MM:SS first
+        return None, "Enter a Prime Video timecode (e.g. 00:43:55) or 2 words of dialogue."
     tc_m = _op_re.match(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$", q)
     if tc_m:
         hh = int(tc_m.group(1) or 0)
         mm = int(tc_m.group(2) or 0)
         ss = int(tc_m.group(3) or 0)
         ms = int((tc_m.group(4) or "0").ljust(3, "0")[:3])
-        sec = hh * 3600.0 + mm * 60.0 + ss + (ms / 1000.0)
-        return sec, f"Timecode {hh:02d}:{mm:02d}:{ss:02d}"
+        return hh * 3600.0 + mm * 60.0 + ss + (ms / 1000.0), f"Timecode {hh:02d}:{mm:02d}:{ss:02d}"
     if _op_re.match(r"^\d+(?:\.\d+)?$", q):
         sec = float(q)
         return sec, f"{sec:.1f}s"
 
     man = manifest or {}
-    cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
+    cues = LAST_RAW_SRT_CUES or man.get("cues") or man.get("timeline") or man.get("scenes") or []
     q_low = q.lower()
     words = [w for w in _op_re.split(r"\W+", q_low) if w]
-    best_sec = None
-    best_txt = ""
-    best_score = 0
+    best_sec, best_txt, best_score = None, "", 0
     for c in cues:
         if not isinstance(c, dict):
             continue
-        hay = " ".join(
-            str(c.get(k) or "") for k in ("text", "sample_text", "dialogue", "hud_header", "state", "archetype")
-        )
+        hay = " ".join(str(c.get(k) or "") for k in ("text", "sample_text", "dialogue", "hud_header", "state"))
         hay_low = hay.lower()
         score = 10 if q_low in hay_low else sum(2 for w in words if w in hay_low)
         if score > best_score:
-            st_sec = c.get("start_sec")
-            if st_sec is None:
-                st_sec = c.get("start", c.get("tc_sec", 0.0))
+            st_sec = c.get("start_sec", c.get("start", c.get("tc_sec", 0.0)))
             try:
                 best_sec = float(st_sec)
                 best_score = score
-                best_txt = hay.strip().replace("\n", " ")[:64]
+                best_txt = hay.strip().replace("\n", " ")[:60]
             except Exception:
                 pass
     if best_sec is not None:
@@ -1085,7 +1101,9 @@ def _clean_num(val, lo: int, hi: int, default: int) -> int:
     return max(lo, min(hi, n))
 
 
-def extract_ai_palette_json(raw_clip: str) -> dict:
+def extract_ai_palette_and_skin(raw_clip: str, movie_title: str = "") -> tuple[dict, dict]:
+    '''Extracts BOTH the 8 lighting archetype states AND the custom visualizer_skin block!'''
+    global LAST_VISUALIZER_SKIN
     txt = str(raw_clip or "").strip()
     txt = _op_re.sub(r"^```(?:json)?\s*", "", txt, flags=_op_re.IGNORECASE)
     txt = _op_re.sub(r"\s*```$", "", txt)
@@ -1097,13 +1115,18 @@ def extract_ai_palette_json(raw_clip: str) -> dict:
     parsed = _op_json.loads(blob)
     if not isinstance(parsed, dict):
         raise ValueError("Clipboard JSON root must be an object.")
+
+    raw_skin = parsed.get("visualizer_skin") if isinstance(parsed.get("visualizer_skin"), dict) else None
+    state_src = parsed
     for wrap_key in ("states", "palette", "archetypes", "cues", "profiles"):
         if wrap_key in parsed and isinstance(parsed[wrap_key], dict):
-            parsed = parsed[wrap_key]
+            state_src = parsed[wrap_key]
+            if raw_skin is None and isinstance(state_src.get("visualizer_skin"), dict):
+                raw_skin = state_src.get("visualizer_skin")
             break
 
     cleaned = {}
-    for key, val in parsed.items():
+    for key, val in state_src.items():
         k_up = str(key).strip().upper()
         if k_up not in _EXPECTED_ARCHETYPES or not isinstance(val, dict):
             continue
@@ -1130,7 +1153,15 @@ def extract_ai_palette_json(raw_clip: str) -> dict:
 
     if not cleaned:
         raise ValueError("JSON did not contain any valid Aether lighting archetype keys.")
-    return cleaned
+
+    clean_skin = _avw_tap.sanitize_visualizer_skin(raw_skin, movie_title=movie_title)
+    LAST_VISUALIZER_SKIN = clean_skin
+    return cleaned, clean_skin
+
+
+def extract_ai_palette_json(raw_clip: str) -> dict:
+    states, _ = extract_ai_palette_and_skin(raw_clip)
+    return states
 
 
 def build_op_colorist_spell(
@@ -1152,70 +1183,79 @@ def build_op_colorist_spell(
     beats_section = ""
     raw_cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
     if raw_cues and not override_differs_from_demo:
-        step = max(1, len(raw_cues) // 14)
-        picked = raw_cues[::step][:14]
+        step = max(1, len(raw_cues) // 12)
+        picked = raw_cues[::step][:12]
         lines = []
         for c in picked:
             if isinstance(c, dict):
                 tc = c.get("start_tc") or c.get("tc") or c.get("start_sec", "")
                 st = c.get("state") or c.get("archetype", "")
-                tx = str(c.get("text") or c.get("sample_text") or c.get("hud_header") or "").replace("\n", " ")[:110]
+                tx = str(c.get("text") or c.get("sample_text") or c.get("hud_header") or "").replace("\n", " ")[:105]
                 lines.append(f"  - [{tc}] ({st}) {tx}")
         if lines:
             beats_section = "\nSAMPLED TIMECODED BEATS FROM LOADED .SRT:\n" + "\n".join(lines) + "\n"
 
-    if vibe_note.strip():
-        vibe_line = f'  CREATIVE LUT : "{vibe_note.strip()}"'
-    else:
-        vibe_line = "  CREATIVE LUT : Authentic theatrical Director of Photography (DOP) film stock, split-toning & diegetic practicals"
+    vibe_line = (
+        f'  CREATIVE LUT : "{vibe_note.strip()}"'
+        if vibe_note.strip()
+        else "  CREATIVE LUT : Authentic theatrical Director of Photography (DOP) film stock, split-toning & diegetic practicals"
+    )
 
     sep = "=" * 74
     return "\n".join([
-        "You are an Academy Award-winning Master Film Colorist (Company 3 Senior DI) and ASC/BSC Director of Photography,",
-        "co-engineering a dark-room Mini-LED / OLED bias-lighting and multi-zone RGB swarm score for:",
+        "You are an Academy Award-winning Master Film Colorist (Company 3 Senior DI), ASC Director of Photography,",
+        "and Sci-Fi UI/HUD Graphic Designer (Territory Studio / Cantina Creative), engineering BOTH a dark-room",
+        "multi-zone RGB lighting score AND a bespoke Cyberdeck Visualizer HUD Skin for:",
         "",
         f'  TARGET WORK  : "{chosen_title}"',
         vibe_line,
         beats_section.rstrip(),
         sep,
-        "PHASE 1 - PHOTOCHEMICAL & DIEGETIC RECALL (DO THIS INTERNALLY FIRST)",
+        "PHASE 1 - PHOTOCHEMICAL & DIEGETIC RECALL",
         sep,
-        f'1. Recall the exact visual grammar of "{chosen_title}": its Director of Photography, camera/film stock pipeline,',
-        "   production design, and theatrical color-timing LUT.",
-        "2. Identify the world's real DIEGETIC light sources (sodium streetlamps, CRT monitors, starship corridors, neon rain,",
-        "   candlelight, desert sun bounce, weapon/engine plasma, bioluminescence, firelight).",
-        "3. Establish KEY vs. SHADOW SPLIT-TONING (35-180 deg hue separation) so addressable LED strips paint 3D spatial depth.",
+        f'1. Recall the exact visual grammar of "{chosen_title}": its Director of Photography, film stock/sensor, and theatrical LUT.',
+        "2. Identify real DIEGETIC light sources (sodium lamps, CRT monitors, sonar/starship consoles, neon rain, firelight, bioluminescence).",
+        "3. Establish KEY vs. SHADOW SPLIT-TONING (35-180 deg hue separation) for 3D addressable strip gradients.",
         "",
         sep,
         "PHASE 2 - DARK-ROOM MINI-LED / OLED OPTICAL PHYSICS RULES (MANDATORY)",
         sep,
         "- CHIAROSCURO BRIGHTNESS CEILING (`lifx_hsbk` = [Hue 0-360, Sat 0-100, Bri 14-48, Kelvin 1800-7500]):",
-        "  * NEVER exceed 48% room brightness (blinding light ruins Mini-LED/OLED black floors & human dark adaptation).",
+        "  * NEVER exceed 48% room brightness (preserves OLED/Mini-LED ink blacks & human dark adaptation).",
         "  * Quiet/dread: 14-20% Bri | Dialogue/suspense: 18-28% Bri | Action/awe: 26-36% Bri | Peak Crisis ONLY: 38-48% Bri.",
-        "- AVOID MUDDY OLIVE: Never pair Hue 38-55 with low saturation at low brightness; use warm Hue 18-34 + Kelvin 2000-2700K.",
-        "- SPATIAL GRADIENT COUNTERWEIGHTS:",
-        "  * `phosphor_primary`   : Dominant diegetic key-light hex (#RRGGBB) - HUD primary & WLED gradient start.",
-        "  * `phosphor_secondary` : Split-tone shadow counterweight hex (#RRGGBB) - WLED/Adalight gradient end.",
-        "  * `stick_rgb`          : High-chroma jewel-tone accent hex (#RRGGBB, >=85% sat) for thumbstick rings / PC ARGB.",
-        f'- IN-UNIVERSE CALLOUT (`hud_header`): <= 28 uppercase chars naming a real location/system/faction from "{chosen_title}"',
-        "  (NEVER use 'The Abyss', 'Deep Core', or underwater terms unless this work is actually set underwater!).",
+        "- SPATIAL ROLES: `phosphor_primary` (key hex), `phosphor_secondary` (shadow counterweight hex), `stick_rgb` (>=85% sat jewel accent).",
+        f'- `hud_header`: <= 28 uppercase chars naming a real in-universe location/system from "{chosen_title}".',
         "",
         sep,
-        "PHASE 3 - MAP ALL 8 ENGINE ARCHETYPE SLOTS TO THIS WORK'S DRAMATIC ARC",
+        "PHASE 3 - DESIGN THE IN-UNIVERSE VISUALIZER HUD SKIN (`visualizer_skin`)",
         sep,
-        "Keep these EXACT 8 JSON slot keys, translating each slot into THIS work's world:",
-        '  1. "ABYSSAL_ISOLATION"    -> [QUIET VOID / NOCTURNAL DREAD] Solitude, vast scale, deep shadow (Bri 14-20).',
-        '  2. "COMMAND_TELEMETRY"    -> [OPERATIONS / FOCUSED DIALOGUE] Interiors, investigation, planning (Bri 18-25).',
-        '  3. "SONAR_PING_CADENCE"   -> [SUSPENSE / STEALTH & PULSE] Ticking-clock tension, stalking threat (Bri 18-26).',
-        '  4. "TACTICAL_SUBMERSIBLE" -> [KINETIC PURSUIT / MOMENTUM] Chases, vehicles/machinery, adrenaline (Bri 25-34).',
-        '  5. "HULL_HAZARD"          -> [PEAK CRISIS / COMBAT & IMPACT] Maximum danger, alarms, climax (Bri 38-48).',
-        '  6. "BIOLUM_CONTACT"       -> [WONDER / THE UNCANNY & AWE] Revelation, magic/sci-fi awe, epiphany (Bri 26-38).',
-        '  7. "SURFACE_BREATH"       -> [SAFE HAVEN / INTIMACY & RELIEF] Golden warmth, tenderness, exhale (Bri 22-30).',
-        '  8. "FINAL_ASCENT"         -> [CATHARSIS / END-CREDITS AFTERGLOW] Defining thematic chord at fade-out (Bri 24-35).',
+        f'Design a live floating HUD & Rainmeter visualizer skin tailored to "{chosen_title}":',
+        '- `skin_title`: <= 32 uppercase chars naming an authentic in-universe console/HUD (e.g. "NOSTROMO // MU-TH-UR 6000", "LAPD 2049 // SPINNER K-HUD").',
+        '- `geometry_style`: Pick the SINGLE best-fitting live procedural display mode from these exact 4 options:',
+        '    * "SONAR_RADAR"      (rotating sweep + range rings - naval, deep-sea, tactical tracking, stealth)',
+        '    * "CRT_OSCILLOSCOPE" (phosphor dual-sine waveform - retro-futurist, horror, hacker, analog sci-fi)',
+        '    * "SPECTRUM_BARS"    (11-band kinetic pillars - cyberpunk, action, musical, neon cityscapes)',
+        '    * "HORIZON_PULSE"    (anamorphic horizon arc - space opera, desert epics, fantasy, prestige drama)',
+        '- `accent_glyph`: 1 iconic Unicode symbol matching the world (e.g. "", "", "", "", "").',
+        '- `bg_hex` & `grid_hex`: Ultra-dark HUD background (#04070C..#100812) and subtle reticle grid hex (#12263A..#2E1A36).',
+        '- `telemetry_labels`: Array of 3 short uppercase in-universe gauge labels (<= 10 chars each, e.g. ["HULL PSI", "O2 MIX", "DEPTH M"]).',
+        '- `pulse_speed`: Float 0.5 (slow atmospheric) to 1.8 (high-adrenaline).',
         "",
-        "OUTPUT CONTRACT: Reply with ONLY a single valid raw JSON object (no prose before or after) matching this exact schema:",
+        sep,
+        "PHASE 4 - MAP ALL 8 LIGHTING ARCHETYPE SLOTS + `visualizer_skin`",
+        sep,
+        "Reply with ONLY a single raw valid JSON object (no prose before or after) matching this exact schema:",
         "{",
-        '  "ABYSSAL_ISOLATION": {"hud_header": "LOCATION // MOOD", "lifx_hsbk": [210, 82, 16, 3600], "phosphor_primary": "#00B4D8", "phosphor_secondary": "#1D3557", "stick_rgb": "#0096C7"},',
+        '  "visualizer_skin": {',
+        '    "skin_title": "IN-UNIVERSE CONSOLE // HUD",',
+        '    "geometry_style": "SONAR_RADAR",',
+        '    "accent_glyph": "",',
+        '    "bg_hex": "#05080E",',
+        '    "grid_hex": "#13293D",',
+        '    "telemetry_labels": ["GAUGE 1", "GAUGE 2", "GAUGE 3"],',
+        '    "pulse_speed": 1.0',
+        "  },",
+        '  "ABYSSAL_ISOLATION": {"hud_header": "LOCATION // VOID", "lifx_hsbk": [210, 82, 16, 3600], "phosphor_primary": "#00B4D8", "phosphor_secondary": "#1D3557", "stick_rgb": "#0096C7"},',
         '  "COMMAND_TELEMETRY": {"hud_header": "...", "lifx_hsbk": [195, 45, 22, 3800], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
         '  "SONAR_PING_CADENCE": {"hud_header": "...", "lifx_hsbk": [170, 70, 22, 3600], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
         '  "TACTICAL_SUBMERSIBLE": {"hud_header": "...", "lifx_hsbk": [26, 90, 30, 2800], "phosphor_primary": "#...", "phosphor_secondary": "#...", "stick_rgb": "#..."},',
@@ -1229,35 +1269,6 @@ def build_op_colorist_spell(
 
 build_ai_colorist_prompt = build_op_colorist_spell
 # === END AETHER OP SPELL v1.4.2 ===
-
-# === BEGIN AETHER RAW SRT TAP v1.5.1 ===
-import aether_acoustic_sync as _aas_tap
-
-LAST_RAW_SRT_CUES: list[dict] = []
-LAST_RAW_SRT_SIG: str = ""
-
-
-def _tap_capture_srt_args(args, kwargs) -> None:
-    global LAST_RAW_SRT_CUES, LAST_RAW_SRT_SIG
-    for val in list(args) + list(kwargs.values()):
-        if isinstance(val, str) and "-->" in val and len(val) > 40:
-            cues = _aas_tap.parse_raw_srt_cues(val)
-            if cues:
-                LAST_RAW_SRT_CUES = cues
-                LAST_RAW_SRT_SIG = f"{len(cues)}:{cues[0]['start_sec']}:{cues[-1]['end_sec']}"
-                break
-
-
-for _fn_name, _fn_obj in list(globals().items()):
-    if callable(_fn_obj) and not _fn_name.startswith("_") and getattr(_fn_obj, "__module__", "") == __name__:
-        if any(k in _fn_name.lower() for k in ("compile", "parse", "srt", "manifest")):
-            def _make_wrapper(_orig):
-                def _wrapped(*a, **kw):
-                    _tap_capture_srt_args(a, kw)
-                    return _orig(*a, **kw)
-                return _wrapped
-            globals()[_fn_name] = _make_wrapper(_fn_obj)
-# === END AETHER RAW SRT TAP v1.5.1 ===
 
 
 if __name__ == "__main__":

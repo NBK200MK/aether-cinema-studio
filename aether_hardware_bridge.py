@@ -1251,3 +1251,22 @@ if "send_openrgb_color" in globals():
             orgb_devs = 0
         return int(orgb_devs or 0) + (1 if go2_ok else 0)
 # === END AETHER GO2 DIRECT HID DRIVER v1.4.3 ===
+
+# === BEGIN AETHER LAMPARRAY UDP BRIDGE v1.6.0 ===
+import socket as _la_sock
+
+
+def forward_gibson_lamparray_udp(rgb: tuple[int, int, int]) -> None:
+    '''Restores GibsonSuite AetherInput localhost UDP :9881 LampArray peripheral tap.'''
+    try:
+        hx = "{:02X}{:02X}{:02X}".format(
+            max(0, min(255, int(rgb[0]))),
+            max(0, min(255, int(rgb[1]))),
+            max(0, min(255, int(rgb[2]))),
+        )
+        u = _la_sock.socket(_la_sock.AF_INET, _la_sock.SOCK_DGRAM)
+        u.sendto(f"RGB:{hx}".encode("utf-8"), ("127.0.0.1", 9881))
+        u.close()
+    except Exception:
+        pass
+# === END AETHER LAMPARRAY UDP BRIDGE v1.6.0 ===

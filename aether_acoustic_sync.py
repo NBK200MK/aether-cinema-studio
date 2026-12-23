@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-'''Aether Cinema Studio v1.5.1 - Zero-pip Air-Gap Microphone Dialogue Auto-Sync.
-
-Listens to live room/speaker movie audio across the air gap using Windows' built-in
-offline System.Speech.Recognition engine loaded with a constrained phrase grammar
-compiled directly from the active .SRT subtitle track. Automatically snaps and
-micro-locks the lighting playhead hands-free (even after fast-forwarding streaming video).
-'''
+'''Aether Cinema Studio v1.6.0 - Zero-pip Air-Gap Microphone Dialogue Auto-Sync.'''
 from __future__ import annotations
 
 import json
@@ -20,7 +14,7 @@ import time
 from typing import Callable
 
 _TAG_RE = re.compile(r"<[^>]+>|\[[^\]]*\]|\([^\)]*\)|\{[^\}]*\}")
-_SPEAKER_RE = re.compile(r"^\s*(?:[-–—]+\s*)?[A-Z0-9 _.'-]{2,22}:\s*")
+_SPEAKER_RE = re.compile(r"^\s*(?:[-]+\s*)?[A-Z0-9 _.'-]{2,22}:\s*")
 _CLEAN_RE = re.compile(r"[^a-zA-Z0-9' ]+")
 _SRT_BLOCK_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*\r?\n(.*?)(?=\r?\n\r?\n|\Z)",
@@ -29,7 +23,6 @@ _SRT_BLOCK_RE = re.compile(
 
 
 def parse_raw_srt_cues(srt_text: str) -> list[dict]:
-    '''Extract every individual timestamped dialogue cue from raw .SRT / .VTT text.'''
     txt = str(srt_text or "")
     if "-->" not in txt:
         return []
@@ -42,8 +35,17 @@ def parse_raw_srt_cues(srt_text: str) -> list[dict]:
     return out
 
 
+def extract_sdh_tags(raw_text: str) -> list[str]:
+    tags = re.findall(r"\[([^\]]{2,36})\]|\(([^\)]{2,36})\)", str(raw_text or ""))
+    out = []
+    for a, b in tags:
+        t = (a or b).strip().upper()
+        if t and t not in out:
+            out.append(t)
+    return out[:3]
+
+
 def build_acoustic_phrase_index(cues: list[dict], max_phrases: int = 1800) -> list[dict]:
-    '''Compile timestamped .SRT cues into clean 3-to-9-word spoken recognition clauses.'''
     raw_items = []
     for c in cues or []:
         if not isinstance(c, dict):
@@ -57,34 +59,28 @@ def build_acoustic_phrase_index(cues: list[dict], max_phrases: int = 1800) -> li
             en_f = float(en) if en is not None else (st_f + 2.4)
         except Exception:
             continue
-        body = str(c.get("text") or c.get("sample_text") or c.get("dialogue") or "")
-        body = body.replace("\r", "\n")
+        body = str(c.get("text") or c.get("sample_text") or c.get("dialogue") or "").replace("\r", "\n")
         cleaned_lines = []
         for ln in body.split("\n"):
             ln = _TAG_RE.sub(" ", ln)
             ln = _SPEAKER_RE.sub(" ", ln)
-            ln = ln.replace("♪", " ").replace("#", " ")
+            ln = ln.replace("", " ").replace("#", " ")
             if ln.strip():
                 cleaned_lines.append(ln.strip())
         joined = " ".join(cleaned_lines)
         if not joined:
             continue
-        # Split multi-sentence subtitle blocks into natural spoken clauses
-        clauses = [cl.strip() for cl in re.split(r"[.?!;—–]+", joined) if cl.strip()]
-        if not clauses:
-            clauses = [joined]
+        clauses = [cl.strip() for cl in re.split(r"[.?!;]+", joined) if cl.strip()] or [joined]
         dur = max(0.6, en_f - st_f)
         for idx, cl in enumerate(clauses):
-            norm = _CLEAN_RE.sub(" ", cl).strip()
-            norm = re.sub(r"\s+", " ", norm)
+            norm = re.sub(r"\s+", " ", _CLEAN_RE.sub(" ", cl).strip())
             words = norm.split()
             if len(words) < 3:
                 continue
             if len(words) > 9:
                 words = words[:9]
                 norm = " ".join(words)
-            alpha_len = sum(1 for ch in norm if ch.isalpha())
-            if alpha_len < 11:
+            if sum(1 for ch in norm if ch.isalpha()) < 11:
                 continue
             frac = idx / max(1, len(clauses))
             clause_start = round(st_f + dur * frac * 0.65, 2)
@@ -103,25 +99,20 @@ def build_acoustic_phrase_index(cues: list[dict], max_phrases: int = 1800) -> li
 
     unique_keys = list(by_key.keys())
     if len(unique_keys) > max_phrases:
-        # Prioritize longer, unique anchor phrases evenly distributed across the whole film
         step = len(unique_keys) / float(max_phrases)
-        picked = []
-        for i in range(max_phrases):
-            picked.append(unique_keys[min(len(unique_keys) - 1, int(i * step))])
+        picked = [unique_keys[min(len(unique_keys) - 1, int(i * step))] for i in range(max_phrases)]
         unique_keys = list(dict.fromkeys(picked))
 
-    index = []
-    for k in unique_keys:
-        it = meta_by_key[k]
-        times = sorted(by_key[k])
-        index.append({
-            "phrase": it["phrase"],
+    return [
+        {
+            "phrase": meta_by_key[k]["phrase"],
             "key": k,
-            "times": times,
-            "words": it["words"],
-            "unique": len(times) == 1,
-        })
-    return index
+            "times": sorted(by_key[k]),
+            "words": meta_by_key[k]["words"],
+            "unique": len(by_key[k]) == 1,
+        }
+        for k in unique_keys
+    ]
 
 
 _PS_CSHARP_LISTENER = r'''
@@ -152,7 +143,7 @@ public static class AetherAirGapEar {
             if (ri == null) { ri = r; }
         }
         if (ri == null) {
-            Console.Out.WriteLine("{\"type\":\"error\",\"msg\":\"No Windows Speech Recognizer pack installed.\"}");
+            Console.Out.WriteLine("{\"type\":\"error\",\"msg\":\"No Windows Speech Recognizer installed.\"}");
             Console.Out.Flush();
             return;
         }
@@ -199,7 +190,7 @@ public static class AetherAirGapEar {
             int lastLvlEmit = Environment.TickCount;
             sre.AudioLevelUpdated += (s, e) => {
                 int now = Environment.TickCount;
-                if (now - lastLvlEmit >= 250) {
+                if (now - lastLvlEmit >= 160) {
                     lastLvlEmit = now;
                     Console.Out.WriteLine("{\"type\":\"level\",\"lvl\":" + e.AudioLevel + "}");
                     Console.Out.Flush();
@@ -244,8 +235,6 @@ Add-Type -TypeDefinition $cs -ReferencedAssemblies "System.Speech"
 
 
 class AcousticDialogueSyncEngine:
-    '''Manages live Air-Gap Microphone -> .SRT timecode locking & hands-free jump tracking.'''
-
     def __init__(
         self,
         get_clock_fn: Callable[[], float],
@@ -262,7 +251,7 @@ class AcousticDialogueSyncEngine:
         self._thread: threading.Thread | None = None
         self._phrase_map: dict[str, dict] = {}
         self._word_inv: list[tuple[set[str], dict]] = []
-        self._pending_jump: tuple[float, float, str] | None = None  # (target_sec, wall_ts, phrase)
+        self._pending_jump: tuple[float, float, str] | None = None
         self.mic_level = 0
         self.indexed_count = 0
 
@@ -309,14 +298,11 @@ class AcousticDialogueSyncEngine:
                 pass
 
     def resolve_recognized_speech(self, gram: str, text: str, conf: float, dur_sec: float) -> tuple[float | None, str, bool]:
-        '''Pure testable decision logic: returns (target_live_sec, reason, should_autoplay).'''
-        key = _CLEAN_RE.sub(" ", str(text or "")).strip().lower()
-        key = re.sub(r"\s+", " ", key)
+        key = re.sub(r"\s+", " ", _CLEAN_RE.sub(" ", str(text or "")).strip().lower())
         if not key or not self._phrase_map:
             return None, "", False
 
         item = self._phrase_map.get(key)
-        # Fallback fuzzy token match if NOISE_SINK caught partial words
         if item is None:
             spoken_words = {w for w in key.split() if len(w) >= 3}
             if len(spoken_words) < 2:
@@ -338,28 +324,21 @@ class AcousticDialogueSyncEngine:
         cur_sec = float(self._get_clock() or 0.0)
         playing = bool(self._is_playing())
         utter_offset = max(0.6, min(5.5, float(dur_sec))) + 0.28
-
-        # Pick occurrence closest to current playhead
-        times = item["times"]
-        nearest_st = min(times, key=lambda t: abs((t + utter_offset) - cur_sec))
+        nearest_st = min(item["times"], key=lambda t: abs((t + utter_offset) - cur_sec))
         target_sec = round(nearest_st + utter_offset, 2)
         delta = abs(target_sec - cur_sec)
         now = time.monotonic()
 
-        # 1. Paused or Within Local Drift Window (+-90s): instant lock & auto-start!
         if (not playing and delta <= 95.0 and conf >= 0.34) or (playing and delta <= 48.0 and conf >= 0.40):
             self._pending_jump = None
             if not playing or delta >= 0.60:
                 return target_sec, f'Mic Locked "{item["phrase"]}" ({int(conf*100)}%)', True
             return None, f'Mic In-Sync "{item["phrase"]}" (drift {delta:.1f}s)', False
 
-        # 2. Fast-Forward / Cross-Movie Jump (delta > 48s):
-        #    a) High-confidence unique 4+ word anchor jumps immediately!
         if item["unique"] and item["words"] >= 4 and conf >= 0.53:
             self._pending_jump = None
             return target_sec, f'Mic Auto-Jumped -> "{item["phrase"]}" ({int(conf*100)}%)', True
 
-        #    b) Two-hit cluster confirmation within 20 seconds (rock-solid zero false jumps!)
         if conf >= 0.38:
             if self._pending_jump is not None:
                 prev_sec, prev_wall, _ = self._pending_jump
@@ -367,36 +346,29 @@ class AcousticDialogueSyncEngine:
                     self._pending_jump = None
                     return target_sec, f'Mic Confirmed Scene Jump -> "{item["phrase"]}"', True
             self._pending_jump = (target_sec, now, item["phrase"])
-            return None, f'Mic heard "{item["phrase"]}" @ {int(target_sec//60):02d}:{int(target_sec%60):02d} (confirming jump...)', False
+            return None, f'Mic heard "{item["phrase"]}" @ {int(target_sec//60):02d}:{int(target_sec%60):02d} (confirming...)', False
 
         return None, "", False
 
     def _worker(self) -> None:
         tmp_dir = Path(tempfile.gettempdir())
-        ps_file = tmp_dir / "aether_ear_v151.ps1"
+        ps_file = tmp_dir / "aether_ear_v160.ps1"
         phr_file = tmp_dir / f"aether_phrases_{os.getpid()}.txt"
         try:
             ps_file.write_text(_PS_CSHARP_LISTENER.strip(), encoding="utf-8")
-            phrases_txt = "\n".join(it["phrase"] for it in self._phrase_map.values())
-            phr_file.write_text(phrases_txt, encoding="utf-8")
-
-            cflags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+            phr_file.write_text("\n".join(it["phrase"] for it in self._phrase_map.values()), encoding="utf-8")
+            cflags = 0x08000000 if sys.platform == "win32" else 0
             proc = subprocess.Popen(
                 [
                     "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                     "-File", str(ps_file), "-PhraseFile", str(phr_file), "-ParentPid", str(os.getpid()),
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=cflags,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", creationflags=cflags,
             )
             self._proc = proc
             if proc.stdout is None:
                 return
-
             for raw_line in proc.stdout:
                 if not self._running:
                     break
@@ -407,21 +379,17 @@ class AcousticDialogueSyncEngine:
                     ev = json.loads(ln)
                 except Exception:
                     continue
-                etype = ev.get("type")
-                if etype == "ready":
-                    self._emit_status(
-                        f"Air-Gap Mic Auto-Sync ARMED ({ev.get('phrases', 0)} .SRT phrases indexed | {ev.get('culture', 'en-US')})"
-                    )
-                elif etype == "level":
+                et = ev.get("type")
+                if et == "ready":
+                    self._emit_status(f"Air-Gap Mic Auto-Sync ARMED ({ev.get('phrases', 0)} .SRT phrases | {ev.get('culture', 'en-US')})")
+                elif et == "level":
                     self.mic_level = int(ev.get("lvl", 0))
-                elif etype == "error":
+                elif et == "error":
                     self._emit_status(f"Mic Auto-Sync Warning: {ev.get('msg', '')}")
-                elif etype == "speech":
+                elif et == "speech":
                     t_sec, msg, autoplay = self.resolve_recognized_speech(
-                        str(ev.get("gram", "")),
-                        str(ev.get("text", "")),
-                        float(ev.get("conf", 0.0)),
-                        float(ev.get("dur", 1.2)),
+                        str(ev.get("gram", "")), str(ev.get("text", "")),
+                        float(ev.get("conf", 0.0)), float(ev.get("dur", 1.2)),
                     )
                     if t_sec is not None:
                         self._on_lock(t_sec, msg, autoplay)

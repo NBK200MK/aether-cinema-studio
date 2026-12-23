@@ -177,3 +177,51 @@ def install_or_export_rainmeter_hud(bridge_inc_path: str | Path | None = None, e
         "rmskin_path": str(rmskin_file),
         "activated": activated,
     }
+def apply_custom_skin_to_rainmeter(skin_cfg: dict | None, bridge_inc_path: str | Path | None = None, activate: bool = False) -> bool:
+    '''Hot-updates the installed Rainmeter HUD INI title & glyph from an AI visualizer_skin block.'''
+    cfg = skin_cfg or {}
+    title = str(cfg.get("skin_title") or "AETHER // P31 TELEMETRY").replace("\n", " ").strip()[:34]
+    glyph = str(cfg.get("accent_glyph") or "P31").strip()[:3]
+    ini_txt = render_aether_hud_ini(bridge_inc_path=bridge_inc_path)
+    ini_txt = ini_txt.replace("Text=P31 // #AetherHeader#", f"Text={glyph} {title} // #AetherHeader#")
+
+    home = Path.home()
+    wrote = False
+    for skins_root in (home / "Documents" / "Rainmeter" / "Skins", home / "OneDrive" / "Documents" / "Rainmeter" / "Skins"):
+        if skins_root.exists():
+            skin_dir = skins_root / "AetherCinemaHUD"
+            skin_dir.mkdir(parents=True, exist_ok=True)
+            (skin_dir / "AetherHUD.ini").write_text(ini_txt, encoding="utf-8")
+            wrote = True
+            break
+
+    if sys.platform == "win32" and activate:
+        for rm_exe in (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Rainmeter" / "Rainmeter.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Rainmeter" / "Rainmeter.exe",
+        ):
+            if rm_exe.exists():
+                try:
+                    if not wrote:
+                        install_or_export_rainmeter_hud(bridge_inc_path=bridge_inc_path)
+                    subprocess.Popen([str(rm_exe), "!RefreshApp"])
+                    subprocess.Popen([str(rm_exe), "!ActivateConfig", "AetherCinemaHUD", "AetherHUD.ini"])
+                    return True
+                except Exception:
+                    pass
+    return wrote
+
+
+def deactivate_rainmeter_hud() -> None:
+    if sys.platform != "win32":
+        return
+    for rm_exe in (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Rainmeter" / "Rainmeter.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Rainmeter" / "Rainmeter.exe",
+    ):
+        if rm_exe.exists():
+            try:
+                subprocess.Popen([str(rm_exe), "!DeactivateConfig", "AetherCinemaHUD"])
+            except Exception:
+                pass
+            break

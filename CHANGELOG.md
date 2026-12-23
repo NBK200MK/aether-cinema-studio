@@ -2,6 +2,14 @@
 
 All notable changes to **Aether Cinema Studio** will be documented in this file.
 
+## [1.6.0] - 2026-12-23
+
+### Added
+- **Air-Gap Microphone Dialogue Auto-Sync (`aether_acoustic_sync.py`):** Zero-`pip` offline Windows Speech-to-`.SRT` phrase engine that locks and auto-starts playback hands-free when movie dialogue plays
+- **Auto-Run P31 Cyberdeck Visualizer Widget (`aether_visualizer_widget.py`):** Borderless always-on-top HUD overlay + `RUN VISUALIZER ON PLAY` radio selector (`Off` | `P31 HUD Widget` | `Rainmeter + Widget`)
+- **AI Visualizer Skin Designer in OP Prompt:** Master Colorist prompt now generates custom `visualizer_skin` designs (`SONAR_RADAR`, `CRT_OSCILLOSCOPE`, `SPECTRUM_BARS`, `HORIZON_PULSE` + in-universe telemetry gauges) that hot-skin both the live widget and Rainmeter
+- **LampArray `:9881` Peripheral Tap:** Restored localhost UDP `:9881` RGB broadcast compatibility
+
 ## [1.5.0] - 2026-12-23
 
 ### Added

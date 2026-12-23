@@ -1330,10 +1330,11 @@ def _install_op_spell_ui():
     import aether_audio_reactive as _aar
     import aether_rainmeter_skin as _ars
     import aether_acoustic_sync as _aas
+    import aether_visualizer_widget as _avw
 
-    if getattr(AetherCinemaApp, "_op_spell_v151", False):
+    if getattr(AetherCinemaApp, "_op_spell_v160", False):
         return
-    AetherCinemaApp._op_spell_v151 = True
+    AetherCinemaApp._op_spell_v160 = True
     _orig_init = AetherCinemaApp.__init__
 
     def _find_widget(node, cls, substr):
@@ -1357,10 +1358,19 @@ def _install_op_spell_ui():
                 return hit
         return None
 
+    def _hex_to_rgb_tuple(hx: str) -> tuple[int, int, int]:
+        s = str(hx or "#00D8FF").lstrip("#")
+        if len(s) >= 6:
+            try:
+                return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+            except Exception:
+                pass
+        return (0, 216, 255)
+
     def _patched_init(self, *args, **kwargs):
         if _sys.platform == "win32" and not getattr(AetherCinemaApp, "_singleton_mutex", None):
             try:
-                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v151")
+                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v160")
                 if _ct.windll.kernel32.GetLastError() == 183:
                     hw = _ct.windll.user32.FindWindowW(None, "Aether Cinema Studio")
                     if hw:
@@ -1379,11 +1389,22 @@ def _install_op_spell_ui():
         self.op_vibe_var = _tk.StringVar(value="")
         self.prime_sync_var = _tk.StringVar(value="")
         self.mic_hud_var = _tk.StringVar(value="Mic Ear: Indexing .SRT dialogue...")
+        # Radio Selector: "OFF" | "WIDGET" | "RAINMETER_BOTH" (defaults to WIDGET so playing auto-launches HUD!)
+        self.viz_mode_var = _tk.StringVar(value="WIDGET")
+        self._viz_manual_preview = False
+        self._was_playing_prev = False
+        self._rainmeter_active = False
         self._last_seen_manifest_title = ""
         self._last_indexed_sig = ""
+        self._last_lamparray_hex = ""
         self._fallback_playing = False
         self._fallback_wall_t0 = 0.0
         self._fallback_media_t0 = 0.0
+
+        self._viz_widget = _avw.AetherVisualizerWidget(
+            self.root,
+            on_manual_close=lambda: setattr(self, "_viz_manual_preview", False),
+        )
 
         scale_widget = _find_scale(self.root)
 
@@ -1404,24 +1425,49 @@ def _install_op_spell_ui():
                 val = getattr(self, attr, None)
                 if isinstance(val, bool):
                     return val
-            pause_btn = _find_widget(self.root, _tk.Button, "Pause")
-            if pause_btn is not None:
+            if _find_widget(self.root, _tk.Button, "Pause") is not None:
                 return True
             return self._fallback_playing
 
-        def _ensure_clock_playing() -> None:
-            if _is_clock_playing():
+        def _sync_visualizer_lifecycle(now_playing: bool) -> None:
+            mode = self.viz_mode_var.get()
+            inc_p = _Path.cwd() / "abyss_cue_bridge.inc"
+            if mode == "OFF" and not self._viz_manual_preview:
+                if self._viz_widget.visible:
+                    self._viz_widget.hide()
+                if self._rainmeter_active:
+                    _ars.deactivate_rainmeter_hud()
+                    self._rainmeter_active = False
                 return
-            play_btn = _find_widget(self.root, _tk.Button, "Play")
-            if play_btn is not None:
-                try:
-                    play_btn.invoke()
-                    return
-                except Exception:
-                    pass
-            self._fallback_playing = True
-            self._fallback_media_t0 = _get_current_seconds()
-            self._fallback_wall_t0 = _time.monotonic()
+
+            if now_playing or self._viz_manual_preview:
+                if mode in ("WIDGET", "RAINMETER_BOTH") or self._viz_manual_preview:
+                    self._viz_widget.show()
+                if mode == "RAINMETER_BOTH" and not self._rainmeter_active:
+                    _ars.apply_custom_skin_to_rainmeter(self._viz_widget.skin, bridge_inc_path=inc_p, activate=True)
+                    self._rainmeter_active = True
+            else:
+                if self._viz_widget.visible and not self._viz_manual_preview:
+                    self._viz_widget.hide()
+                if self._rainmeter_active:
+                    _ars.deactivate_rainmeter_hud()
+                    self._rainmeter_active = False
+
+        def _ensure_clock_playing() -> None:
+            if not _is_clock_playing():
+                play_btn = _find_widget(self.root, _tk.Button, "Play")
+                if play_btn is not None:
+                    try:
+                        play_btn.invoke()
+                    except Exception:
+                        self._fallback_playing = True
+                        self._fallback_media_t0 = _get_current_seconds()
+                        self._fallback_wall_t0 = _time.monotonic()
+                else:
+                    self._fallback_playing = True
+                    self._fallback_media_t0 = _get_current_seconds()
+                    self._fallback_wall_t0 = _time.monotonic()
+            _sync_visualizer_lifecycle(True)
 
         def _seek_to_seconds(target_sec: float, reason: str = "", autoplay: bool = False):
             t_clamped = max(0.0, float(target_sec))
@@ -1465,7 +1511,60 @@ def _install_op_spell_ui():
                 if hasattr(self, "status_var"):
                     self.status_var.set(msg)
 
-        # Background Audio Reactivity Fallback (for unsubtitled music/sports)
+        def _active_cue_snapshot(cur_sec: float) -> dict:
+            man = getattr(self, "manifest", None) or {}
+            cues = man.get("cues") or man.get("timeline") or man.get("scenes") or []
+            states_map = man.get("states") or man.get("profiles") or getattr(_acc, "ARCHETYPE_PROFILES", {}) or {}
+            active_c = {}
+            for c in cues:
+                if not isinstance(c, dict):
+                    continue
+                st = float(c.get("start_sec", c.get("start", 0.0)) or 0.0)
+                en = float(c.get("end_sec", c.get("end", st + 6.0)) or (st + 6.0))
+                if st <= cur_sec <= en:
+                    active_c = c
+                    break
+                if st <= cur_sec:
+                    active_c = c
+
+            state_id = str(active_c.get("state") or active_c.get("archetype") or "ABYSSAL_ISOLATION")
+            prof = states_map.get(state_id) if isinstance(states_map, dict) else None
+            if not isinstance(prof, dict):
+                prof = {}
+            pri = str(active_c.get("phosphor_primary") or prof.get("phosphor_primary") or "#00D8FF")
+            sec = str(active_c.get("phosphor_secondary") or prof.get("phosphor_secondary") or "#0077B6")
+            stk = str(active_c.get("stick_rgb") or prof.get("stick_rgb") or pri)
+            hsbk = active_c.get("lifx_hsbk") or prof.get("lifx_hsbk") or [204, 85, 18, 3500]
+            bri = int(hsbk[2]) if isinstance(hsbk, (list, tuple)) and len(hsbk) >= 3 else 18
+            hdr = str(active_c.get("hud_header") or prof.get("hud_header") or state_id)
+
+            # Pull exact spoken line + [SDH] tags from raw SRT cues if available
+            dlg = str(active_c.get("text") or active_c.get("sample_text") or active_c.get("dialogue") or "")
+            raw_list = getattr(_acc, "LAST_RAW_SRT_CUES", None) or []
+            for rc in raw_list:
+                if rc["start_sec"] <= cur_sec <= (rc["end_sec"] + 0.8):
+                    dlg = rc["text"]
+                    break
+            sdh = _aas.extract_sdh_tags(dlg)
+            clean_dlg = re.sub(r"<[^>]+>", "", dlg).replace("\n", " ").strip()
+
+            hh = int(cur_sec // 3600)
+            mm = int((cur_sec % 3600) // 60)
+            ss = int(cur_sec % 60)
+            return {
+                "state_id": state_id,
+                "hud_header": hdr,
+                "timecode": f"{hh:02d}:{mm:02d}:{ss:02d}",
+                "primary": pri,
+                "secondary": sec,
+                "stick": stk,
+                "bri_pct": bri,
+                "dialogue": clean_dlg or "Monitoring dark-room chiaroscuro envelope...",
+                "sdh_tags": sdh,
+            }
+
+        import re
+
         def _on_audio_env(env: dict):
             if getattr(self, "_closing_studio", False):
                 return
@@ -1483,7 +1582,6 @@ def _install_op_spell_ui():
 
         self._audio_mon = _aar.AudioReactiveMonitor(on_envelope=_on_audio_env)
 
-        # AIR-GAP MICROPHONE DIALOGUE AUTO-SYNC ENGINE (v1.5.1)
         def _on_mic_lock(target_sec: float, reason: str, autoplay: bool):
             if getattr(self, "_closing_studio", False):
                 return
@@ -1527,6 +1625,15 @@ def _install_op_spell_ui():
                     except Exception:
                         pass
             try:
+                self._viz_widget.destroy()
+            except Exception:
+                pass
+            try:
+                if self._rainmeter_active:
+                    _ars.deactivate_rainmeter_hud()
+            except Exception:
+                pass
+            try:
                 go2 = getattr(_ahb, "_GO2_HID_SINGLETON", None)
                 if go2 is not None:
                     go2.close()
@@ -1550,22 +1657,22 @@ def _install_op_spell_ui():
         if copy_btn is not None:
             parent = copy_btn.master
 
-            v15_bar = _tk.Frame(parent, bg="#071510", highlightbackground="#38FF7A", highlightthickness=1, padx=8, pady=6)
-            hdr_row = _tk.Frame(v15_bar, bg="#071510")
+            v16_bar = _tk.Frame(parent, bg="#071510", highlightbackground="#38FF7A", highlightthickness=1, padx=8, pady=6)
+            hdr_row = _tk.Frame(v16_bar, bg="#071510")
             hdr_row.pack(fill="x")
             _tk.Label(
                 hdr_row,
-                text="AIR-GAP MIC DIALOGUE AUTO-SYNC (HANDS-FREE) + STREAM SNAP:",
+                text="AIR-GAP MIC DIALOGUE AUTO-SYNC  +  AUTO-RUN VISUALIZER HUD:",
                 bg="#071510", fg="#38FF7A", font=("Segoe UI", 8, "bold"), anchor="w",
             ).pack(side="left")
             lbl_lvl = _tk.Label(
-                hdr_row, text="MIC LVL: --", bg="#071510", fg="#00D8FF", font=("Consolas", 8, "bold"), anchor="e",
+                hdr_row, text="MIC: --", bg="#071510", fg="#00D8FF", font=("Consolas", 8, "bold"), anchor="e",
             )
             lbl_lvl.pack(side="right")
 
-            # Live Mic Dialogue Readout + Toggle Row
-            ear_row = _tk.Frame(v15_bar, bg="#071510")
-            ear_row.pack(fill="x", pady=(3, 4))
+            # Row 1: Mic Auto-Sync Toggle + Live Phrase Readout
+            ear_row = _tk.Frame(v16_bar, bg="#071510")
+            ear_row.pack(fill="x", pady=(3, 3))
             btn_ear = _tk.Button(
                 ear_row, text="Mic Auto-Sync: LIVE",
                 bg="#38FF7A", fg="#041509", relief="flat", font=("Segoe UI", 8, "bold"), padx=9, pady=2, cursor="hand2",
@@ -1583,15 +1690,51 @@ def _install_op_spell_ui():
 
             btn_ear.configure(command=_toggle_ear)
             btn_ear.pack(side="left", padx=(0, 6))
-
             _tk.Label(
                 ear_row, textvariable=self.mic_hud_var, bg="#040B08", fg="#9AE6B4",
                 font=("Consolas", 8), anchor="w", padx=6, pady=3,
             ).pack(side="left", fill="x", expand=True)
 
-            # Manual Timecode / Phrase Snap + Micro-Nudge Row
-            sync_row = _tk.Frame(v15_bar, bg="#071510")
-            sync_row.pack(fill="x", pady=(2, 4))
+            # Row 2: RADIO BUTTONS FOR AUTO-LAUNCHING VISUALIZER DURING MOVIE PLAYBACK!
+            viz_row = _tk.Frame(v16_bar, bg="#091D16", padx=6, pady=3)
+            viz_row.pack(fill="x", pady=(1, 4))
+            _tk.Label(
+                viz_row, text="RUN VISUALIZER ON PLAY:",
+                bg="#091D16", fg="#00D8FF", font=("Consolas", 8, "bold"),
+            ).pack(side="left", padx=(0, 6))
+
+            def _on_viz_radio_change():
+                _sync_visualizer_lifecycle(_is_clock_playing())
+
+            for r_lbl, r_val in (
+                ("Off", "OFF"),
+                ("P31 HUD Widget", "WIDGET"),
+                ("Rainmeter + Widget", "RAINMETER_BOTH"),
+            ):
+                _tk.Radiobutton(
+                    viz_row, text=r_lbl, variable=self.viz_mode_var, value=r_val,
+                    command=_on_viz_radio_change,
+                    bg="#091D16", fg="#F0F6FC", selectcolor="#051018",
+                    activebackground="#091D16", activeforeground="#38FF7A",
+                    font=("Segoe UI", 8, "bold"), cursor="hand2",
+                ).pack(side="left", padx=(0, 6))
+
+            def _toggle_preview_hud():
+                if self._viz_widget.visible:
+                    self._viz_manual_preview = False
+                    self._viz_widget.hide()
+                else:
+                    self._viz_manual_preview = True
+                    self._viz_widget.show()
+
+            _tk.Button(
+                viz_row, text="Pop HUD Now", command=_toggle_preview_hud,
+                bg="#133246", fg="#8CEBFF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=1, cursor="hand2",
+            ).pack(side="right")
+
+            # Row 3: Manual Timecode / Phrase Snap + Micro-Nudge
+            sync_row = _tk.Frame(v16_bar, bg="#071510")
+            sync_row.pack(fill="x", pady=(1, 3))
             ent_sync = _tk.Entry(
                 sync_row, textvariable=self.prime_sync_var, bg="#05080D", fg="#F0F6FC",
                 insertbackground="#00D8FF", relief="flat", font=("Consolas", 9, "bold"),
@@ -1621,7 +1764,8 @@ def _install_op_spell_ui():
                 bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
             ).pack(side="left")
 
-            rm_row = _tk.Frame(v15_bar, bg="#071510")
+            # Row 4: Beat Fallback + Spatial Curve + Rainmeter Export
+            rm_row = _tk.Frame(v16_bar, bg="#071510")
             rm_row.pack(fill="x", pady=(1, 0))
             btn_audio = _tk.Button(
                 rm_row, text="Beat Fallback: OFF",
@@ -1662,19 +1806,20 @@ def _install_op_spell_ui():
 
             def _export_rmskin():
                 inc_p = _Path.cwd() / "abyss_cue_bridge.inc"
+                _ars.apply_custom_skin_to_rainmeter(self._viz_widget.skin, bridge_inc_path=inc_p, activate=True)
                 res = _ars.install_or_export_rainmeter_hud(bridge_inc_path=inc_p)
                 if hasattr(self, "status_var"):
-                    self.status_var.set(f"Rainmeter HUD Ready -> {res['rmskin_path']}")
+                    self.status_var.set(f"Rainmeter HUD Activated & .rmskin exported -> {res['rmskin_path']}")
 
             _tk.Button(
                 rm_row, text="Rainmeter .rmskin", command=_export_rmskin,
                 bg="#271433", fg="#E8B4FF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=2, cursor="hand2",
             ).pack(side="left")
 
-            # --- ANY-MOVIE OP SPELL BAR ---
+            # --- ANY-MOVIE OP SPELL + AI VISUALIZER SKIN DESIGNER BAR ---
             box = _tk.Frame(parent, bg="#0D141F", highlightbackground="#00D8FF", highlightthickness=1, padx=8, pady=6)
             _tk.Label(
-                box, text="TARGET FILM / SHOW (TYPE ANY TITLE OR LOAD .SRT):",
+                box, text="TARGET FILM / SHOW (AI DESIGNS BOTH ROOM PALETTE + CUSTOM VISUALIZER HUD SKIN):",
                 bg="#0D141F", fg="#00D8FF", font=("Segoe UI", 8, "bold"), anchor="w",
             ).pack(fill="x")
             row_in = _tk.Frame(box, bg="#0D141F")
@@ -1696,13 +1841,13 @@ def _install_op_spell_ui():
             ent_vibe.pack(fill="x", ipady=2, pady=(2, 3))
 
             if copy_btn.winfo_manager() == "pack":
-                v15_bar.pack(fill="x", pady=(4, 4), before=copy_btn)
+                v16_bar.pack(fill="x", pady=(4, 4), before=copy_btn)
                 box.pack(fill="x", pady=(0, 6), before=copy_btn)
             elif copy_btn.winfo_manager() == "grid":
                 gi = copy_btn.grid_info()
                 r0 = max(0, int(gi.get("row", 1)))
                 c0 = int(gi.get("column", 0))
-                v15_bar.grid(row=r0, column=c0, sticky="ew", pady=(4, 4))
+                v16_bar.grid(row=r0, column=c0, sticky="ew", pady=(4, 4))
                 box.grid(row=r0, column=c0, sticky="ew", pady=(4, 6))
 
             def _on_copy_op_spell():
@@ -1714,16 +1859,25 @@ def _install_op_spell_ui():
                 self.root.clipboard_append(spell)
                 self.root.update()
                 if hasattr(self, "status_var"):
-                    self.status_var.set(f"Copied OP Cinematographer Spell for '{typed or man.get('movie_title') or 'Film'}'!")
+                    self.status_var.set(
+                        f"Copied OP Colorist + Visualizer Skin Prompt for '{typed or man.get('movie_title') or 'Film'}'!"
+                    )
 
             copy_btn.configure(command=_on_copy_op_spell)
 
         if paste_btn is not None:
             _orig_paste_cmd = paste_btn.cget("command")
+
             def _on_paste_op_palette():
                 try:
                     raw = self.root.clipboard_get()
-                    clean_states = _acc.extract_ai_palette_json(raw)
+                    typed = self.op_movie_var.get().strip()
+                    clean_states, clean_skin = _acc.extract_ai_palette_and_skin(raw, movie_title=typed)
+                    self._viz_widget.apply_skin(clean_skin, movie_title=typed)
+                    inc_p = _Path.cwd() / "abyss_cue_bridge.inc"
+                    _ars.apply_custom_skin_to_rainmeter(
+                        clean_skin, bridge_inc_path=inc_p, activate=(self.viz_mode_var.get() == "RAINMETER_BOTH")
+                    )
                     self.root.clipboard_clear()
                     self.root.clipboard_append(_json.dumps(clean_states))
                     self.root.update()
@@ -1733,9 +1887,13 @@ def _install_op_spell_ui():
                     return
                 if _orig_paste_cmd:
                     self.root.tk.call(_orig_paste_cmd)
+                if hasattr(self, "status_var"):
+                    self.status_var.set(
+                        f"Applied AI Palette + Visualizer Skin '{self._viz_widget.skin['skin_title']}' ({self._viz_widget.skin['geometry_style']})!"
+                    )
+
             paste_btn.configure(command=_on_paste_op_palette)
 
-        # Start Air-Gap Mic Auto-Sync automatically on boot & re-index whenever user loads a new .SRT!
         _refresh_ear_grammar()
         self._acoustic_ear.start()
 
@@ -1744,27 +1902,47 @@ def _install_op_spell_ui():
                 return
             try:
                 _refresh_ear_grammar()
+                now_playing = _is_clock_playing()
+                if now_playing != self._was_playing_prev:
+                    self._was_playing_prev = now_playing
+                    _sync_visualizer_lifecycle(now_playing)
+
+                lvl = self._acoustic_ear.mic_level if self._acoustic_ear.running else 0
                 if copy_btn is not None:
-                    lvl = self._acoustic_ear.mic_level if self._acoustic_ear.running else 0
                     bars = "|" * min(8, max(0, lvl // 8))
                     lbl_lvl.configure(text=f"MIC: {lvl:02d}% {bars:<8}")
+
                 if self._fallback_playing:
                     nxt = self._fallback_media_t0 + (_time.monotonic() - self._fallback_wall_t0)
                     _seek_to_seconds(nxt)
+
+                cur_s = _get_current_seconds()
+                snap = _active_cue_snapshot(cur_s)
+                self._viz_widget.update_telemetry(mic_lvl=lvl, playing=now_playing, **snap)
+
+                # Forward live stick accent hex to GibsonSuite LampArray UDP :9881 when color changes
+                stk_hex = snap.get("stick", "#00D8FF")
+                if stk_hex != self._last_lamparray_hex and hasattr(_ahb, "forward_gibson_lamparray_udp"):
+                    self._last_lamparray_hex = stk_hex
+                    _ahb.forward_gibson_lamparray_udp(_hex_to_rgb_tuple(stk_hex))
+
                 man = getattr(self, "manifest", None) or {}
                 mt = str(man.get("movie_title") or "").strip()
                 if mt and mt != self._last_seen_manifest_title:
                     self._last_seen_manifest_title = mt
                     if "demo" not in mt.lower():
-                        self.op_movie_var.set(_acc.clean_release_movie_title(mt) or mt)
+                        cleaned_t = _acc.clean_release_movie_title(mt) or mt
+                        self.op_movie_var.set(cleaned_t)
+                        if "abyss" not in cleaned_t.lower():
+                            self._viz_widget.apply_skin(None, movie_title=cleaned_t)
             except Exception:
                 pass
             try:
-                self.root.after(300, _poll_loop)
+                self.root.after(220, _poll_loop)
             except Exception:
                 pass
 
-        self.root.after(400, _poll_loop)
+        self.root.after(300, _poll_loop)
 
     AetherCinemaApp.__init__ = _patched_init
 
