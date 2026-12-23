@@ -14,7 +14,7 @@ import time
 from typing import Callable
 
 _TAG_RE = re.compile(r"<[^>]+>|\[[^\]]*\]|\([^\)]*\)|\{[^\}]*\}")
-_SPEAKER_RE = re.compile(r"^\s*(?:[-]+\s*)?[A-Z0-9 _.'-]{2,22}:\s*")
+_SPEAKER_RE = re.compile(r"^\s*(?:[-\u2013\u2014]+\s*)?[A-Z0-9 _.\'-]{2,22}:\s*")
 _CLEAN_RE = re.compile(r"[^a-zA-Z0-9' ]+")
 _SRT_BLOCK_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*\r?\n(.*?)(?=\r?\n\r?\n|\Z)",
@@ -64,13 +64,13 @@ def build_acoustic_phrase_index(cues: list[dict], max_phrases: int = 1800) -> li
         for ln in body.split("\n"):
             ln = _TAG_RE.sub(" ", ln)
             ln = _SPEAKER_RE.sub(" ", ln)
-            ln = ln.replace("", " ").replace("#", " ")
+            ln = ln.replace("\u266a", " ").replace("#", " ")
             if ln.strip():
                 cleaned_lines.append(ln.strip())
         joined = " ".join(cleaned_lines)
         if not joined:
             continue
-        clauses = [cl.strip() for cl in re.split(r"[.?!;]+", joined) if cl.strip()] or [joined]
+        clauses = [cl.strip() for cl in re.split(r"[.?!;\u2014\u2013]+", joined) if cl.strip()] or [joined]] or [joined]
         dur = max(0.6, en_f - st_f)
         for idx, cl in enumerate(clauses):
             norm = re.sub(r"\s+", " ", _CLEAN_RE.sub(" ", cl).strip())

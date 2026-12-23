@@ -18,7 +18,7 @@ VALID_GEOMETRIES = ("SONAR_RADAR", "CRT_OSCILLOSCOPE", "SPECTRUM_BARS", "HORIZON
 DEFAULT_VISUALIZER_SKIN = {
     "skin_title": "DEEP CORE // BENTHIC SONAR MK-IV",
     "geometry_style": "SONAR_RADAR",
-    "accent_glyph": "",
+    "accent_glyph": "\u2295",
     "bg_hex": "#05080E",
     "grid_hex": "#13293D",
     "telemetry_labels": ["HULL PSI", "O2 MIX", "TRENCH M"],
@@ -51,8 +51,8 @@ def sanitize_visualizer_skin(raw_skin: dict | None, movie_title: str = "") -> di
             geom = "SONAR_RADAR"
     base["geometry_style"] = geom
 
-    glyph = str(raw_skin.get("accent_glyph") or "").strip()[:2]
-    base["accent_glyph"] = glyph or ""
+    glyph = str(raw_skin.get("accent_glyph") or "\u2295").strip()[:2]
+    base["accent_glyph"] = glyph or "\u2295"
 
     for hk in ("bg_hex", "grid_hex"):
         m = re.search(r"#?([0-9A-Fa-f]{6})\b", str(raw_skin.get(hk) or ""))
@@ -260,7 +260,7 @@ class AetherVisualizerWidget:
             c.create_line(12, gy, W - 12, gy, fill=grid_c, width=1)
 
         # Header Bar + Controls
-        glyph = self.skin.get("accent_glyph", "")
+        glyph = self.skin.get("accent_glyph", "\u2295")
         skin_title = self.skin.get("skin_title", "AETHER // P31 TELEMETRY")
         geom = self.skin.get("geometry_style", "SONAR_RADAR")
         short_geom = geom.split("_")[0]
@@ -273,9 +273,9 @@ class AetherVisualizerWidget:
         c.create_rectangle(336, 5, 395, 21, fill="#0D1724", outline=grid_c)
         c.create_text(365, 13, text=short_geom, fill=sec, font=("Consolas", 7, "bold"))
         c.create_rectangle(399, 5, 419, 21, fill="#0D1724", outline=grid_c)
-        c.create_text(409, 13, text="", fill="#9AA5B8", font=("Consolas", 8))
+        c.create_text(409, 13, text="\u25d0", fill="#9AA5B8", font=("Consolas", 8))
         c.create_rectangle(423, 5, 442, 21, fill="#1E0E14", outline="#5C2330")
-        c.create_text(432, 13, text="", fill="#FF7B72", font=("Consolas", 9, "bold"))
+        c.create_text(432, 13, text="\u00d7", fill="#FF7B72", font=("Consolas", 9, "bold"))
 
         # Left Visualizer Viewport (x: 14..152, y: 28..148)
         vx0, vy0, vx1, vy1 = 14, 28, 150, 148
@@ -340,7 +340,7 @@ class AetherVisualizerWidget:
         c.create_text(436, 37, anchor="e", text=tc, fill=pri, font=("Consolas", 10, "bold"))
 
         st_id = str(self._state.get("state_id") or "ABYSSAL_ISOLATION")
-        play_tag = " LIVE" if self._state.get("playing") else " PAUSED"
+        play_tag = "\u25cf LIVE" if self._state.get("playing") else "|| PAUSED"
         c.create_text(162, 55, anchor="w", text=f"{play_tag} // {st_id}", fill=sec, font=("Consolas", 8, "bold"))
 
         # 3 Custom In-Universe Gauges from visualizer_skin

@@ -17,11 +17,20 @@
 
 ---
 
+
+### New in `v1.6.1`  Complete Air-Gap Port
+- **Air-Gap Microphone Dialogue Auto-Sync (`aether_acoustic_sync.py`):** Compiles loaded `.srt` lines into an offline Windows Speech phrase grammar so your handheld/PC mic hears movie dialogue across the room and auto-locks + plays cues hands-free (even after fast-forwarding Netflix/Prime).
+- **Auto-Run P31 Floating Visualizer HUD (`aether_visualizer_widget.py`):** Built-in `RUN VISUALIZER ON PLAY` radio selector (`Off` | `P31 HUD Widget` | `Rainmeter + Widget`) automatically launches a low-glare translucent HUD (`SONAR_RADAR`, `CRT_OSCILLOSCOPE`, `SPECTRUM_BARS`, `HORIZON_PULSE`) during playback.
+- **AI Visualizer Skin Designer:** Clicking `1. Copy Prompt for Any AI` now asks Grok, Claude, ChatGPT, or Gemini to design **both** the 8 room-lighting states **and** an in-universe `visualizer_skin` + custom telemetry gauges for that film.
+- **Native Zero-OpenRGB Legion Go 2 Thumbstick Driver:** Speaks 64-byte HID Report `0x05` directly to `VID_17EF` via Win32 `hid.dll` & SteamOS/Linux `/dev/hidraw`.
+
+---
+
 ## ⚡ Why Subtitles Beat HDMI Passthrough
 
 HDMI sync boxes average the outer 5% of edge pixels—breaking on streaming HDCP DRM, washing out Mini-LED/OLED black floors with bright sky glare, and missing off-screen tension completely.
 
-**Aether Cinema Studio (`v1.6.0`)** treats a plain `.srt` subtitle file (especially Hearing-Impaired **SDH** tracks with `[SONAR PINGING]`, `[HULL CREAKING]`, `[ALARM BLARING]`) as a **timecoded lighting screenplay**, keeping room illumination inside a calibrated **14%–48% chiaroscuro brightness envelope**.
+**Aether Cinema Studio (`v1.6.1`)** treats a plain `.srt` subtitle file (especially Hearing-Impaired **SDH** tracks with `[SONAR PINGING]`, `[HULL CREAKING]`, `[ALARM BLARING]`) as a **timecoded lighting screenplay**, keeping room illumination inside a calibrated **14%–48% chiaroscuro brightness envelope**.
 
 ---
 
@@ -127,10 +136,10 @@ The turnkey installer, Win32 DPAPI vault (`crypt32.dll`), and zero-`pyserial` US
 - [x] 9 native zero-`pip` smart-light & generic LED strip protocols (`v1.4.1`)
 - [x] Universal Any-Movie ASC / Company-3 Master Colorist Bridge (`v1.4.2`)
 - [x] Native Zero-OpenRGB Lenovo Legion Go 2 Direct Win32 HID Thumbstick Driver (`v1.4.3`)
-- [x] Cross-platform Linux / SteamOS / macOS vault, POSIX `termios` Adalight & `/dev/hidraw` Go 2 driver (`v1.6.0`)
-- [x] Zero-`pip` real-time Win32 `winmm.dll` / PulseAudio PCM audio-peak reactivity fallback (`v1.6.0`)
-- [x] Bundled `AetherCinemaHUD_v1.5.0.rmskin` P31-phosphor Rainmeter cyberdeck HUD package (`v1.6.0`)
-- [x] Multi-room spatial wave delay (`02500ms`) & `CINEMA_S_CURVE` / `CRT_PHOSPHOR_DECAY` easing (`v1.6.0`)
+- [x] Cross-platform Linux / SteamOS / macOS vault, POSIX `termios` Adalight & `/dev/hidraw` Go 2 driver (`v1.6.1`)
+- [x] Zero-`pip` real-time Win32 `winmm.dll` / PulseAudio PCM audio-peak reactivity fallback (`v1.6.1`)
+- [x] Bundled `AetherCinemaHUD_v1.5.0.rmskin` P31-phosphor Rainmeter cyberdeck HUD package (`v1.6.1`)
+- [x] Multi-room spatial wave delay (`02500ms`) & `CINEMA_S_CURVE` / `CRT_PHOSPHOR_DECAY` easing (`v1.6.1`)
 
 ---
 

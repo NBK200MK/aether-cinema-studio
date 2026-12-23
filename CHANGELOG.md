@@ -2,6 +2,11 @@
 
 All notable changes to **Aether Cinema Studio** will be documented in this file.
 
+## [1.6.1] - 2026-12-23
+
+### Fixed
+- Hardened `aether_acoustic_sync.py` and `aether_visualizer_widget.py` with pure-ASCII `\uXXXX` escapes so Windows console pastes never strip music-note or HUD button glyphs, restoring full ~1,400-phrase `.SRT` speech indexing.
+
 ## [1.6.0] - 2026-12-23
 
 ### Added
