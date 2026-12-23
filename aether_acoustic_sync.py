@@ -264,9 +264,7 @@ class AcousticDialogueSyncEngine:
         self._phrase_map = {item["key"]: item for item in idx}
         self._word_inv = [(set(item["key"].split()), item) for item in idx]
         self.indexed_count = len(idx)
-        if self._running:
-            self.stop()
-            self.start()
+        # Never respawn subprocesses inside load_cues()  prevents Windows cursor spinner storms!
         return self.indexed_count
 
     def start(self) -> bool:

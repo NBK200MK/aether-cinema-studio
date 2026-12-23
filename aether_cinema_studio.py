@@ -1329,18 +1329,18 @@ def _install_op_spell_ui():
     import tkinter as _tk
     import aether_cue_compiler as _acc
     import aether_hardware_bridge as _ahb
-    import aether_audio_reactive as _aar
-    import aether_rainmeter_skin as _ars
     import aether_acoustic_sync as _aas
     import aether_visualizer_widget as _avw
 
-    if getattr(AetherCinemaApp, "_op_spell_v173", False):
+    if getattr(AetherCinemaApp, "_op_spell_v173_safe", False):
         return
-    AetherCinemaApp._op_spell_v173 = True
+    AetherCinemaApp._op_spell_v173_safe = True
     _orig_init = AetherCinemaApp.__init__
 
-    def _session_file() -> _Path:
-        return _Path.home() / "GibsonSuite" / "aether_locked_session.json"
+    # Strip --demo before base init if we have a locked session file so base Studio NEVER starts demo auto-play!
+    _sess_path = _Path.home() / "GibsonSuite" / "aether_locked_session.json"
+    if _sess_path.exists() and "--demo" in _sys.argv:
+        _sys.argv = [a for a in _sys.argv if a != "--demo"]
 
     def _find_any_button(node, substr, exact: bool = False):
         sub_l = substr.lower()
@@ -1370,44 +1370,25 @@ def _install_op_spell_ui():
         return None
 
     def _patched_init(self, *args, **kwargs):
-        if _sys.platform == "win32" and not getattr(AetherCinemaApp, "_singleton_mutex", None):
-            try:
-                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v173")
-                if _ct.windll.kernel32.GetLastError() == 183:
-                    hw = _ct.windll.user32.FindWindowW(None, "Aether Cinema Studio")
-                    if hw:
-                        _ct.windll.user32.ShowWindow(hw, 9)
-                        _ct.windll.user32.SetForegroundWindow(hw)
-                    raise SystemExit(0)
-                AetherCinemaApp._singleton_mutex = mtx
-            except SystemExit:
-                raise
-            except Exception:
-                pass
-
         _orig_init(self, *args, **kwargs)
         self._closing_studio = False
         self.op_movie_var = _tk.StringVar(value="The Abyss (1989)")
-        self.op_vibe_var = _tk.StringVar(value="")
         self.prime_sync_var = _tk.StringVar(value="00:44:10")
-        self.lock_banner_var = _tk.StringVar(value="Initializing screenplay cue engine...")
-        # Visualizer only pops when PLAYING (so Studio window stays clean & visible while paused!)
+        self.lock_banner_var = _tk.StringVar(value="Loading locked Prime Video .SRT...")
         self.viz_mode_var = _tk.StringVar(value="FULLSCREEN_DECK")
         self._viz_manual_preview = False
-        self._rainmeter_active = False
 
-        # Fast O(log N) fine-grained cue table (all 1,715 exact SRT cues escalated!)
         self._fast_cues: list[dict] = []
         self._fast_starts: list[float] = []
         self._locked_srt_path: str = ""
 
-        # Master Playback Clock (strictly PAUSED on boot  never auto-plays --demo!)
         self._master_playing = False
         self._master_base_sec = 2650.0
         self._master_wall_t0 = _time.monotonic()
-        self._last_ui_slider_sync = 0.0
+        self._last_banner_upd = 0.0
+        locals_ref = {}
 
-        def _stop_native_demo_autoplay() -> None:
+        def _halt_base_timers() -> None:
             for attr in ("is_playing", "playing", "_playing"):
                 if hasattr(self, attr):
                     try:
@@ -1422,72 +1403,6 @@ def _install_op_spell_ui():
                         setattr(self, tid_attr, None)
                     except Exception:
                         pass
-            p_btn = _find_any_button(self.root, "Pause", exact=True)
-            if p_btn is not None:
-                try:
-                    p_btn.invoke()
-                except Exception:
-                    pass
-
-        def _load_srt_into_fast_engine(srt_file: str | _Path, park_sec: float | None = None) -> int:
-            p = _Path(srt_file)
-            if not p.exists():
-                return 0
-            raw_txt = p.read_text(encoding="utf-8", errors="replace")
-            parsed = _aas.parse_raw_srt_cues(raw_txt)
-            if not parsed:
-                return 0
-            _acc.LAST_RAW_SRT_CUES = parsed
-            _acc.LAST_RAW_SRT_SIG = f"{len(parsed)}:{parsed[0]['start_sec']}:{parsed[-1]['end_sec']}"
-
-            cues_copy = [
-                {
-                    "start_sec": float(c["start_sec"]),
-                    "end_sec": float(c["end_sec"]),
-                    "text": str(c["text"]),
-                    "state": "ABYSSAL_ISOLATION",
-                }
-                for c in parsed
-            ]
-            man_obj = {
-                "movie_title": _acc.clean_release_movie_title(p.name) or "The Abyss (1989)",
-                "duration_sec": float(parsed[-1]["end_sec"]),
-                "cues": cues_copy,
-            }
-            if hasattr(_acc, "escalate_manifest_dramatic_cues"):
-                _acc.escalate_manifest_dramatic_cues(man_obj)
-
-            self.manifest = man_obj
-            self._fast_cues = man_obj["cues"]
-            self._fast_starts = [c["start_sec"] for c in self._fast_cues]
-            self._locked_srt_path = str(p)
-            self.op_movie_var.set(man_obj["movie_title"])
-
-            # Expand native slider range once (without firing scrub loop)
-            sc = _find_any_scale(self.root)
-            if sc is not None:
-                try:
-                    sc.configure(to=max(135.0, float(parsed[-1]["end_sec"]) + 30.0))
-                except Exception:
-                    pass
-
-            haz_cnt = sum(1 for c in self._fast_cues if 2650 <= c["start_sec"] <= 2705 and c.get("state") == "HULL_HAZARD")
-            target_s = self._master_base_sec if park_sec is None else float(park_sec)
-            _seek_to_seconds(target_s, reason=f"LOCKED: {p.name} ({len(self._fast_cues)} cues | {haz_cnt} crash strobes)", autoplay=False)
-
-            # Persist session lock so reopening Studio ALWAYS remembers this SRT & timecode!
-            try:
-                sf = _session_file()
-                sf.parent.mkdir(parents=True, exist_ok=True)
-                sf.write_text(
-                    _json.dumps({"srt_path": str(p), "park_sec": target_s}, indent=2),
-                    encoding="utf-8",
-                )
-            except Exception:
-                pass
-            return len(self._fast_cues)
-
-        self.load_srt_fast_lock = _load_srt_into_fast_engine
 
         def _get_current_seconds() -> float:
             if self._master_playing:
@@ -1501,15 +1416,14 @@ def _install_op_spell_ui():
                 if self._viz_widget.visible:
                     self._viz_widget.hide()
                 return
-            want_full = mode in ("FULLSCREEN_DECK", "RAINMETER_BOTH")
             if now_playing or self._viz_manual_preview:
-                self._viz_widget.show(fullscreen=(want_full or self._viz_manual_preview))
+                self._viz_widget.show(fullscreen=(mode == "FULLSCREEN_DECK" or self._viz_manual_preview))
             else:
                 if self._viz_widget.visible and not self._viz_manual_preview:
                     self._viz_widget.hide()
 
         def set_master_playback(play_state: bool) -> None:
-            _stop_native_demo_autoplay()
+            _halt_base_timers()
             cur = _get_current_seconds()
             self._master_base_sec = cur
             self._master_wall_t0 = _time.monotonic()
@@ -1522,8 +1436,9 @@ def _install_op_spell_ui():
             hh = int(cur // 3600)
             mm = int((cur % 3600) // 60)
             ss = int(cur % 60)
-            st_word = "PLAYING LIVE" if self._master_playing else "PAUSED"
-            self.lock_banner_var.set(f"{st_word} @ {hh:02d}:{mm:02d}:{ss:02d}  |  {_Path(self._locked_srt_path).name if self._locked_srt_path else 'Track Ready'} ({len(self._fast_cues)} cues)")
+            st_w = "PLAYING LIVE" if self._master_playing else "PAUSED"
+            fn_w = _Path(self._locked_srt_path).name if self._locked_srt_path else "Track"
+            self.lock_banner_var.set(f"{st_w} @ {hh:02d}:{mm:02d}:{ss:02d}  |  {fn_w} ({len(self._fast_cues)} cues)")
             _sync_visualizer_lifecycle(self._master_playing)
 
         def toggle_master_playback() -> None:
@@ -1544,7 +1459,6 @@ def _install_op_spell_ui():
                 idx = _bisect.bisect_right(self._fast_starts, cur_sec) - 1
                 if idx >= 0:
                     cand = self._fast_cues[idx]
-                    # Hold last cue state smoothly across brief dialogue pauses
                     if cur_sec <= float(cand.get("end_sec", cur_sec)) + 4.5:
                         active_c = cand
 
@@ -1556,7 +1470,6 @@ def _install_op_spell_ui():
             hdr = str(active_c.get("hud_header") or "DEEP CORE // CAYMAN TRENCH")
             fade_ms = int(active_c.get("fade_ms") or 500)
 
-            # Live 0.55s Red <-> Amber Klaxon Strobe during HULL_HAZARD (crane crash & flooding!)
             if state_id == "HULL_HAZARD":
                 if (int(_time.monotonic() / 0.55) % 2) == 0:
                     hsbk = [4, 98, 46, 2400]
@@ -1590,7 +1503,7 @@ def _install_op_spell_ui():
             }
 
         def _seek_to_seconds(target_sec: float, reason: str = "", autoplay: bool = False):
-            _stop_native_demo_autoplay()
+            _halt_base_timers()
             t_clamped = max(0.0, float(target_sec))
             self._master_base_sec = t_clamped
             self._master_wall_t0 = _time.monotonic()
@@ -1605,29 +1518,55 @@ def _install_op_spell_ui():
                 snap["lifx_hsbk"], snap["primary"], snap["secondary"], snap["stick"], fade_ms=300, force=True
             )
             self._viz_widget.update_telemetry(mic_lvl=0, playing=self._master_playing, cur_sec=t_clamped, **snap)
-            lbl = reason or f"Parked @ {hh:02d}:{mm:02d}:{ss:02d}"
-            self.lock_banner_var.set(f"{lbl}  ->  {hh:02d}:{mm:02d}:{ss:02d} [{snap['state_id']}]")
+            lbl = reason or f"PAUSED @ {hh:02d}:{mm:02d}:{ss:02d}"
+            self.lock_banner_var.set(f"{lbl}  [{snap['state_id']}]")
             if hasattr(self, "status_var"):
                 self.status_var.set(self.lock_banner_var.get())
 
-        self.seek_to_seconds_master = _seek_to_seconds
+        def _load_srt_into_fast_engine(srt_file: str | _Path, park_sec: float = 2650.0) -> int:
+            p = _Path(srt_file)
+            if not p.exists():
+                return 0
+            parsed = _aas.parse_raw_srt_cues(p.read_text(encoding="utf-8", errors="replace"))
+            if not parsed:
+                return 0
+            _acc.LAST_RAW_SRT_CUES = parsed
+            _acc.LAST_RAW_SRT_SIG = f"{len(parsed)}:{parsed[0]['start_sec']}:{parsed[-1]['end_sec']}"
+            cues_copy = [
+                {"start_sec": float(c["start_sec"]), "end_sec": float(c["end_sec"]), "text": str(c["text"]), "state": "ABYSSAL_ISOLATION"}
+                for c in parsed
+            ]
+            man_obj = {
+                "movie_title": _acc.clean_release_movie_title(p.name) or "The Abyss (1989)",
+                "duration_sec": float(parsed[-1]["end_sec"]),
+                "cues": cues_copy,
+            }
+            if hasattr(_acc, "escalate_manifest_dramatic_cues"):
+                _acc.escalate_manifest_dramatic_cues(man_obj)
+            self.manifest = man_obj
+            self._fast_cues = man_obj["cues"]
+            self._fast_starts = [c["start_sec"] for c in self._fast_cues]
+            self._locked_srt_path = str(p)
+            self.op_movie_var.set(man_obj["movie_title"])
 
-        # Optional Mic Auto-Sync & Beat Fallback (BOTH OFF BY DEFAULT so zero background PowerShell / WinMM lag!)
-        self._audio_mon = _aar.AudioReactiveMonitor(on_envelope=None)
-        self._acoustic_ear = _aas.AcousticDialogueSyncEngine(
-            get_clock_fn=_get_current_seconds,
-            is_playing_fn=lambda: self._master_playing,
-            on_sync_lock=lambda t_s, rsn, ap: self.root.after(0, lambda: _seek_to_seconds(t_s, reason=rsn, autoplay=ap)),
-            on_telemetry=lambda txt: self.root.after(0, lambda: self.lock_banner_var.set(txt[:78])),
-        )
+            sc = _find_any_scale(self.root)
+            if sc is not None:
+                try:
+                    sc.configure(to=max(135.0, float(parsed[-1]["end_sec"]) + 30.0))
+                except Exception:
+                    pass
+
+            haz_cnt = sum(1 for c in self._fast_cues if 2650 <= c["start_sec"] <= 2705 and c.get("state") == "HULL_HAZARD")
+            _seek_to_seconds(park_sec, reason=f"PAUSED @ 00:44:10 | {p.name} ({len(self._fast_cues)} cues, {haz_cnt} crash strobes)", autoplay=False)
+            try:
+                _sess_path.parent.mkdir(parents=True, exist_ok=True)
+                _sess_path.write_text(_json.dumps({"srt_path": str(p), "park_sec": park_sec}, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            return len(self._fast_cues)
 
         def _on_clean_close():
             self._closing_studio = True
-            for obj in (self._acoustic_ear, self._audio_mon):
-                try:
-                    obj.stop()
-                except Exception:
-                    pass
             try:
                 self._viz_widget.destroy()
             except Exception:
@@ -1650,50 +1589,33 @@ def _install_op_spell_ui():
         except Exception:
             pass
 
-        locals_ref = {}
-        copy_btn = _find_any_button(self.root, "Copy Prompt")
-        paste_btn = _find_any_button(self.root, "Paste & Apply")
-
-        # Hook native "Load .SRT" button too so picking any file manually ALSO locks into the fast bisect engine!
         native_load_btn = _find_any_button(self.root, "Load .SRT") or _find_any_button(self.root, "Load SRT")
         if native_load_btn is not None:
-            def _pick_and_lock_srt():
+            def _pick_srt():
                 from tkinter import filedialog as _fd
-                picked = _fd.askopenfilename(
-                    title="Select Movie .SRT Subtitle Track",
-                    filetypes=[("SubRip Subtitles", "*.srt"), ("All Files", "*.*")],
-                )
+                picked = _fd.askopenfilename(filetypes=[("SubRip Subtitles", "*.srt"), ("All Files", "*.*")])
                 if picked:
                     _load_srt_into_fast_engine(picked, park_sec=0.0)
             try:
-                native_load_btn.configure(command=_pick_and_lock_srt)
+                native_load_btn.configure(command=_pick_srt)
             except Exception:
                 pass
 
+        copy_btn = _find_any_button(self.root, "Copy Prompt")
         if copy_btn is not None:
             parent = copy_btn.master
             v17_bar = _tk.Frame(parent, bg="#071510", highlightbackground="#38FF7A", highlightthickness=1, padx=8, pady=6)
 
-            # Live Track & Timecode Status Banner
             _tk.Label(
-                v17_bar,
-                textvariable=self.lock_banner_var,
+                v17_bar, textvariable=self.lock_banner_var,
                 bg="#040B08", fg="#38FF7A", font=("Consolas", 9, "bold"), anchor="w", padx=6, pady=4,
             ).pack(fill="x", pady=(0, 4))
 
-            # Visualizer Radio Row
             viz_row = _tk.Frame(v17_bar, bg="#091D16", padx=6, pady=3)
             viz_row.pack(fill="x", pady=(0, 4))
-            _tk.Label(
-                viz_row, text="ON PLAY HUD:",
-                bg="#091D16", fg="#00D8FF", font=("Consolas", 8, "bold"),
-            ).pack(side="left", padx=(0, 4))
+            _tk.Label(viz_row, text="ON PLAY HUD:", bg="#091D16", fg="#00D8FF", font=("Consolas", 8, "bold")).pack(side="left", padx=(0, 4))
 
-            for r_lbl, r_val in (
-                ("Off", "OFF"),
-                ("Fullscreen Seafloor", "FULLSCREEN_DECK"),
-                ("Corner HUD", "WIDGET"),
-            ):
+            for r_lbl, r_val in (("Off", "OFF"), ("Fullscreen Seafloor", "FULLSCREEN_DECK"), ("Corner HUD", "WIDGET")):
                 _tk.Radiobutton(
                     viz_row, text=r_lbl, variable=self.viz_mode_var, value=r_val,
                     command=lambda: _sync_visualizer_lifecycle(self._master_playing),
@@ -1702,7 +1624,7 @@ def _install_op_spell_ui():
                     font=("Segoe UI", 8, "bold"), cursor="hand2",
                 ).pack(side="left", padx=(0, 6))
 
-            def _toggle_preview_hud():
+            def _toggle_preview():
                 if self._viz_widget.visible:
                     self._viz_manual_preview = False
                     self._viz_widget.hide()
@@ -1711,33 +1633,32 @@ def _install_op_spell_ui():
                     self._viz_widget.show(fullscreen=(self.viz_mode_var.get() != "WIDGET"))
 
             _tk.Button(
-                viz_row, text="Preview HUD (F11)", command=_toggle_preview_hud,
+                viz_row, text="Preview HUD (F11)", command=_toggle_preview,
                 bg="#133246", fg="#8CEBFF", relief="flat", font=("Consolas", 8, "bold"), padx=7, pady=1, cursor="hand2",
             ).pack(side="right")
 
-            # Master Clock Controls Row
             sync_row = _tk.Frame(v17_bar, bg="#071510")
-            sync_row.pack(fill="x", pady=(0, 2))
+            sync_row.pack(fill="x")
             ent_sync = _tk.Entry(
                 sync_row, textvariable=self.prime_sync_var, bg="#05080D", fg="#F0F6FC",
-                insertbackground="#00D8FF", relief="flat", font=("Consolas", 10, "bold"), width=14,
+                insertbackground="#00D8FF", relief="flat", font=("Consolas", 10, "bold"), width=12,
             )
             ent_sync.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 4))
 
-            def _do_snap_clock(*_a):
+            def _do_snap(*_a):
                 sec, msg = _acc.find_sync_target_seconds(getattr(self, "manifest", None), self.prime_sync_var.get())
                 if sec is not None:
                     _seek_to_seconds(sec, msg, autoplay=False)
 
-            ent_sync.bind("<Return>", _do_snap_clock)
+            ent_sync.bind("<Return>", _do_snap)
             _tk.Button(
-                sync_row, text="Snap Clock", command=_do_snap_clock,
+                sync_row, text="Snap Clock", command=_do_snap,
                 bg="#00D8FF", fg="#051018", relief="flat", font=("Segoe UI", 8, "bold"), padx=8, cursor="hand2",
             ).pack(side="left", padx=(0, 4))
 
             btn_play_master = _tk.Button(
                 sync_row, text="PLAY (F9)", command=toggle_master_playback,
-                bg="#38FF7A", fg="#041509", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, cursor="hand2",
+                bg="#38FF7A", fg="#041509", relief="flat", font=("Segoe UI", 9, "bold"), padx=14, cursor="hand2",
             )
             btn_play_master.pack(side="left", padx=(0, 4))
             locals_ref["btn_play_master"] = btn_play_master
@@ -1745,118 +1666,49 @@ def _install_op_spell_ui():
             _tk.Button(
                 sync_row, text="-0.5s",
                 command=lambda: _seek_to_seconds(max(0.0, _get_current_seconds() - 0.5), "Nudged -0.5s", autoplay=self._master_playing),
-                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=5, cursor="hand2",
+                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
             ).pack(side="left", padx=(0, 2))
             _tk.Button(
                 sync_row, text="+0.5s",
                 command=lambda: _seek_to_seconds(_get_current_seconds() + 0.5, "Nudged +0.5s", autoplay=self._master_playing),
-                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=5, cursor="hand2",
-            ).pack(side="left", padx=(0, 4))
-
-            # Opt-in Mic Sync button (OFF by default so zero background PowerShell processes run!)
-            btn_ear = _tk.Button(
-                sync_row, text="Mic Sync: OFF",
-                bg="#1C2636", fg="#9AA5B8", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
-            )
-            def _toggle_ear():
-                if self._acoustic_ear.running:
-                    self._acoustic_ear.stop()
-                    btn_ear.configure(text="Mic Sync: OFF", bg="#1C2636", fg="#9AA5B8")
-                else:
-                    if self._fast_cues:
-                        self._acoustic_ear.load_cues(self._fast_cues)
-                    self._acoustic_ear.start()
-                    btn_ear.configure(text="Mic Sync: ON", bg="#143D25", fg="#38FF7A")
-            btn_ear.configure(command=_toggle_ear)
-            btn_ear.pack(side="left")
-
-            # Any-Movie OP Spell Box
-            box = _tk.Frame(parent, bg="#0D141F", highlightbackground="#00D8FF", highlightthickness=1, padx=8, pady=5)
-            _tk.Label(
-                box, text="TARGET FILM / SHOW (FOR AI PALETTE + VISUALIZER SKIN DESIGNER):",
-                bg="#0D141F", fg="#00D8FF", font=("Segoe UI", 8, "bold"), anchor="w",
-            ).pack(fill="x")
-            ent_movie = _tk.Entry(
-                box, textvariable=self.op_movie_var, bg="#070A0F", fg="#F5F7FA",
-                insertbackground="#38FF7A", relief="flat", font=("Segoe UI", 9, "bold"),
-            )
-            ent_movie.pack(fill="x", ipady=2, pady=(2, 2))
+                bg="#162231", fg="#C9D1D9", relief="flat", font=("Consolas", 8, "bold"), padx=6, cursor="hand2",
+            ).pack(side="left")
 
             if copy_btn.winfo_manager() == "pack":
-                v17_bar.pack(fill="x", pady=(4, 4), before=copy_btn)
-                box.pack(fill="x", pady=(0, 6), before=copy_btn)
+                v17_bar.pack(fill="x", pady=(4, 6), before=copy_btn)
             elif copy_btn.winfo_manager() == "grid":
                 gi = copy_btn.grid_info()
-                r0 = max(0, int(gi.get("row", 1)))
-                c0 = int(gi.get("column", 0))
-                v17_bar.grid(row=r0, column=c0, sticky="ew", pady=(4, 4))
-                box.grid(row=r0, column=c0, sticky="ew", pady=(4, 6))
+                v17_bar.grid(row=max(0, int(gi.get("row", 1))), column=int(gi.get("column", 0)), sticky="ew", pady=(4, 6))
 
-            copy_btn.configure(
-                command=lambda: (
-                    self.root.clipboard_clear(),
-                    self.root.clipboard_append(
-                        _acc.build_op_colorist_spell(getattr(self, "manifest", None) or {}, movie_override=self.op_movie_var.get().strip())
-                    ),
-                    self.root.update(),
-                )
-            )
-
-        if paste_btn is not None:
-            _orig_paste_cmd = paste_btn.cget("command")
-            def _on_paste_op_palette():
-                try:
-                    raw = self.root.clipboard_get()
-                    clean_states, clean_skin = _acc.extract_ai_palette_and_skin(raw, movie_title=self.op_movie_var.get().strip())
-                    self._viz_widget.apply_skin(clean_skin, movie_title=self.op_movie_var.get().strip())
-                    self.root.clipboard_clear()
-                    self.root.clipboard_append(_json.dumps(clean_states))
-                    self.root.update()
-                except Exception:
-                    return
-                if _orig_paste_cmd:
-                    self.root.tk.call(_orig_paste_cmd)
-            paste_btn.configure(command=_on_paste_op_palette)
-
-        # Global F9 (Play/Pause) & F11 (Fullscreen Seafloor Toggle)  works even while browser/remote is used!
         self._f9_down = False
         self._f11_down = False
 
-        def _boot_restore_locked_srt():
-            _stop_native_demo_autoplay()
-            # 1. Check saved session lock file first, then Prime Abyss SRT
-            candidates = []
-            sf = _session_file()
-            park_t = 2650.0
-            if sf.exists():
+        def _boot_lock():
+            _halt_base_timers()
+            cands = []
+            pt = 2650.0
+            if _sess_path.exists():
                 try:
-                    sdata = _json.loads(sf.read_text(encoding="utf-8"))
-                    if sdata.get("srt_path"):
-                        candidates.append(_Path(sdata["srt_path"]))
-                    if isinstance(sdata.get("park_sec"), (int, float)):
-                        park_t = float(sdata["park_sec"])
+                    sd = _json.loads(_sess_path.read_text(encoding="utf-8"))
+                    if sd.get("srt_path"):
+                        cands.append(_Path(sd["srt_path"]))
+                    if isinstance(sd.get("park_sec"), (int, float)):
+                        pt = float(sd["park_sec"])
                 except Exception:
                     pass
-            candidates.extend([
+            cands.extend([
                 _Path.home() / "GibsonSuite" / "subtitles_clean" / "the.abyss.1989.amzn-web.en.srt",
                 _Path.home() / "GibsonSuite" / "AetherInput" / "abyss.srt",
             ])
-            for cand in candidates:
-                if cand.exists():
-                    _load_srt_into_fast_engine(cand, park_sec=park_t)
+            for c in cands:
+                if c.exists():
+                    _load_srt_into_fast_engine(c, park_sec=pt)
                     break
-            # Ensure Studio main window is visible, normal, and focused on desktop
-            try:
-                self.root.deiconify()
-                self.root.lift()
-            except Exception:
-                pass
 
-        def _fast_nonblocking_loop():
+        def _lightweight_loop():
             if getattr(self, "_closing_studio", False):
                 return
             try:
-                # 1. Global F9 / F11 hotkeys
                 if _sys.platform == "win32":
                     f9 = bool(_ct.windll.user32.GetAsyncKeyState(0x78) & 0x8000)
                     f11 = bool(_ct.windll.user32.GetAsyncKeyState(0x7A) & 0x8000)
@@ -1877,7 +1729,6 @@ def _install_op_spell_ui():
                     elif not f11:
                         self._f11_down = False
 
-                # 2. Only update telemetry & async hardware queue while actively playing (or HUD visible)
                 if self._master_playing or self._viz_widget.visible:
                     cur_s = _get_current_seconds()
                     snap = _active_cue_snapshot(cur_s)
@@ -1888,17 +1739,15 @@ def _install_op_spell_ui():
                             snap["lifx_hsbk"], snap["primary"], snap["secondary"], snap["stick"], fade_ms=snap["fade_ms"]
                         )
                         now_m = _time.monotonic()
-                        if (now_m - self._last_ui_slider_sync) >= 0.5:
-                            self._last_ui_slider_sync = now_m
-                            self.lock_banner_var.set(
-                                f"PLAYING LIVE @ {snap['timecode']}  [{snap['state_id']}]  {snap['dialogue'][:42]}"
-                            )
+                        if (now_m - self._last_banner_upd) >= 0.5:
+                            self._last_banner_upd = now_m
+                            self.lock_banner_var.set(f"PLAYING @ {snap['timecode']} [{snap['state_id']}] {snap['dialogue'][:40]}")
             except Exception:
                 pass
-            self.root.after(120, _fast_nonblocking_loop)
+            self.root.after(125, _lightweight_loop)
 
-        self.root.after(200, _boot_restore_locked_srt)
-        self.root.after(320, _fast_nonblocking_loop)
+        self.root.after(150, _boot_lock)
+        self.root.after(300, _lightweight_loop)
 
     AetherCinemaApp.__init__ = _patched_init
 

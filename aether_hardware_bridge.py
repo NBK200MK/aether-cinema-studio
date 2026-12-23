@@ -1365,7 +1365,7 @@ def _tx_hardware_sync(h: int, s: int, b: int, k: int, pri_hex: str, stk_hex: str
 
 
 class _AsyncCinemaTransmitter:
-    '''Dedicated single-flight background thread: NEVER blocks or sleeps on the Tkinter GUI thread!'''
+    '''Single persistent background thread: ZERO subprocesses, ZERO UI-thread sleeps!'''
 
     def __init__(self):
         self._cond = _dlx_th.Condition()
@@ -1383,7 +1383,7 @@ class _AsyncCinemaTransmitter:
         sig = (h, s, b, k, str(pri_hex), str(stk_hex))
         with self._cond:
             now = _dlx_time.monotonic()
-            if not force and sig == self._last_sig and (now - self._last_tx) < 2.4:
+            if not force and sig == _DLX_LAST_SIG_CACHE.get("sig") and (now - self._last_tx) < 2.4:
                 return
             self._pending = (h, s, b, k, str(pri_hex), str(stk_hex), int(fade_ms), sig)
             self._cond.notify()
@@ -1400,10 +1400,11 @@ class _AsyncCinemaTransmitter:
                 _dlx_time.sleep(wait_s)
             h, s, b, k, pri_hex, stk_hex, fade_ms, sig = item
             _tx_hardware_sync(h, s, b, k, pri_hex, stk_hex, fade_ms)
-            self._last_sig = sig
+            _DLX_LAST_SIG_CACHE["sig"] = sig
             self._last_tx = _dlx_time.monotonic()
 
 
+_DLX_LAST_SIG_CACHE = {"sig": None}
 _ASYNC_TX = _AsyncCinemaTransmitter()
 
 
