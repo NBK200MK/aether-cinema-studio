@@ -1,6 +1,6 @@
 ﻿<div align="center">
 
-<img src="assets/aether_hero.svg" alt="Aether Cinema Studio Banner" width="100%"/>
+<img src="assets/aether_hero.png" alt="Aether Cinema Studio Banner" width="100%"/>
 
 <br/>
 
@@ -48,7 +48,7 @@ HDMI sync boxes average the outer 5% of edge pixels—breaking on streaming HDCP
 
 | Studio GUI & Timeline Scrubber | 9-Protocol Lights & Strips Swarm | P31 Phosphor Rainmeter HUD |
 | :---: | :---: | :---: |
-| <img src="assets/preview_studio_gui.svg" alt="Studio GUI" width="100%"/> | <img src="assets/preview_strip_swarm.svg" alt="Swarm Matrix" width="100%"/> | <img src="assets/preview_rainmeter_hud.svg" alt="Rainmeter HUD" width="100%"/> |
+| <img src="assets/preview_studio_gui.png" alt="Studio GUI" width="100%"/> | <img src="assets/preview_strip_swarm.png" alt="Swarm Matrix" width="100%"/> | <img src="assets/preview_rainmeter_hud.png" alt="Rainmeter HUD" width="100%"/> |
 
 > *Live dark-room hardware showcase video (*The Abyss* Special Edition on Mini-LED + LIFX + Legion Go 2) dropping shortly.*
 
