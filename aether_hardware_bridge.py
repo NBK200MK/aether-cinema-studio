@@ -799,3 +799,254 @@ class AetherDirectHardwareActuator:
             with self._lock:
                 self._last_fanout_ts = time.monotonic()
                 self.last_telemetry = "  |  ".join(results[:5]) if results else "Swarm idle (0 active targets)"
+
+# === BEGIN AETHER GO2 DIRECT HID DRIVER v1.4.3 ===
+import ctypes as _go2_ct
+from ctypes import wintypes as _go2_wt
+import sys as _go2_sys
+import threading as _go2_th
+import time as _go2_time
+
+
+class _LegionGo2DirectHID:
+    '''Zero-OpenRGB native Win32 HID driver for Lenovo Legion Go / Go 2 (VID_17EF, PID_61EB..61EE).
+    Features explicit 64-bit ctypes signatures, persistent handle reuse, 12Hz (85ms) MCU pacing,
+    and automatic sleep/detach/reattach custom-mode re-arming across all 3 controller profiles.
+    '''
+    GO2_PIDS = ("pid_61eb", "pid_61ec", "pid_61ed", "pid_61ee")
+
+    def __init__(self):
+        self._lock = _go2_th.Lock()
+        self._path = None
+        self._handle = None
+        self._mode_armed = False
+        self._last_rgb = None
+        self._last_ts = 0.0
+        self._dlls_ready = False
+        self._k32 = None
+        self._hid = None
+        self._setupapi = None
+
+    def _init_win32(self) -> bool:
+        if _go2_sys.platform != "win32" or not hasattr(_go2_ct, "WinDLL"):
+            return False
+        if self._dlls_ready:
+            return True
+        k32 = _go2_ct.WinDLL("kernel32.dll")
+        hid = _go2_ct.WinDLL("hid.dll")
+        setupapi = _go2_ct.WinDLL("setupapi.dll")
+
+        k32.CreateFileW.argtypes = [
+            _go2_wt.LPCWSTR, _go2_wt.DWORD, _go2_wt.DWORD,
+            _go2_ct.c_void_p, _go2_wt.DWORD, _go2_wt.DWORD, _go2_ct.c_void_p,
+        ]
+        k32.CreateFileW.restype = _go2_ct.c_void_p
+        k32.WriteFile.argtypes = [
+            _go2_ct.c_void_p, _go2_ct.c_void_p, _go2_wt.DWORD,
+            _go2_ct.POINTER(_go2_wt.DWORD), _go2_ct.c_void_p,
+        ]
+        k32.WriteFile.restype = _go2_wt.BOOL
+        k32.CloseHandle.argtypes = [_go2_ct.c_void_p]
+        k32.CloseHandle.restype = _go2_wt.BOOL
+
+        hid.HidD_SetOutputReport.argtypes = [_go2_ct.c_void_p, _go2_ct.c_void_p, _go2_wt.ULONG]
+        hid.HidD_SetOutputReport.restype = _go2_wt.BOOLEAN
+        hid.HidD_GetPreparsedData.argtypes = [_go2_ct.c_void_p, _go2_ct.POINTER(_go2_ct.c_void_p)]
+        hid.HidD_GetPreparsedData.restype = _go2_wt.BOOLEAN
+        hid.HidD_FreePreparsedData.argtypes = [_go2_ct.c_void_p]
+        hid.HidD_FreePreparsedData.restype = _go2_wt.BOOLEAN
+
+        self._k32, self._hid, self._setupapi = k32, hid, setupapi
+        self._dlls_ready = True
+        return True
+
+    @staticmethod
+    def _valid_handle(h) -> bool:
+        return h not in (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
+        if self._valid_handle(self._handle) and self._k32 is not None:
+            try:
+                self._k32.CloseHandle(self._handle)
+            except Exception:
+                pass
+        self._handle = None
+        self._mode_armed = False
+
+    @staticmethod
+    def build_rgb_packet(sub_cmd: int, payload: bytes | list[int], cmd: int = 0x10, dev_type: int = 0x00) -> bytes:
+        pkt = bytearray(64)
+        pkt[0] = 0x05  # GO_OUTPUT_REPORT_ID
+        pkt[1] = 0x00  # MCU_CONFIG_DATA
+        pkt[2] = cmd & 0xFF
+        pkt[3] = sub_cmd & 0xFF
+        pkt[4] = dev_type & 0xFF
+        raw = bytes(payload)
+        pkt[5 : 5 + min(59, len(raw))] = raw[:59]
+        return bytes(pkt)
+
+    def _discover_path(self):
+        if not self._init_win32():
+            return None
+        try:
+            k32, hid, setupapi = self._k32, self._hid, self._setupapi
+
+            class GUID(_go2_ct.Structure):
+                _fields_ = [("Data1", _go2_wt.DWORD), ("Data2", _go2_wt.WORD), ("Data3", _go2_wt.WORD), ("Data4", _go2_ct.c_ubyte * 8)]
+
+            class SP_DID(_go2_ct.Structure):
+                _fields_ = [("cbSize", _go2_wt.DWORD), ("InterfaceClassGuid", GUID), ("Flags", _go2_wt.DWORD), ("Reserved", _go2_ct.POINTER(_go2_wt.ULONG))]
+
+            class HIDP_CAPS(_go2_ct.Structure):
+                _fields_ = [
+                    ("Usage", _go2_wt.USHORT), ("UsagePage", _go2_wt.USHORT),
+                    ("InputReportByteLength", _go2_wt.USHORT), ("OutputReportByteLength", _go2_wt.USHORT),
+                    ("FeatureReportByteLength", _go2_wt.USHORT), ("Reserved", _go2_wt.USHORT * 17),
+                    ("NumberLinkCollectionNodes", _go2_wt.USHORT), ("NumberInputButtonCaps", _go2_wt.USHORT),
+                    ("NumberInputValueCaps", _go2_wt.USHORT), ("NumberInputDataIndices", _go2_wt.USHORT),
+                    ("NumberOutputButtonCaps", _go2_wt.USHORT), ("NumberOutputValueCaps", _go2_wt.USHORT),
+                    ("NumberOutputDataIndices", _go2_wt.USHORT), ("NumberFeatureButtonCaps", _go2_wt.USHORT),
+                    ("NumberFeatureValueCaps", _go2_wt.USHORT), ("NumberFeatureDataIndices", _go2_wt.USHORT),
+                ]
+
+            hid.HidD_GetHidGuid.argtypes = [_go2_ct.POINTER(GUID)]
+            hid.HidP_GetCaps.argtypes = [_go2_ct.c_void_p, _go2_ct.POINTER(HIDP_CAPS)]
+            hid.HidP_GetCaps.restype = _go2_wt.LONG
+
+            guid = GUID()
+            hid.HidD_GetHidGuid(_go2_ct.byref(guid))
+            setupapi.SetupDiGetClassDevsW.restype = _go2_ct.c_void_p
+            setupapi.SetupDiGetClassDevsW.argtypes = [_go2_ct.POINTER(GUID), _go2_wt.LPCWSTR, _go2_wt.HWND, _go2_wt.DWORD]
+            hinfo = setupapi.SetupDiGetClassDevsW(_go2_ct.byref(guid), None, None, 0x12)
+            if not self._valid_handle(hinfo):
+                return None
+
+            setupapi.SetupDiEnumDeviceInterfaces.argtypes = [_go2_ct.c_void_p, _go2_ct.c_void_p, _go2_ct.POINTER(GUID), _go2_wt.DWORD, _go2_ct.POINTER(SP_DID)]
+            setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [_go2_ct.c_void_p, _go2_ct.POINTER(SP_DID), _go2_ct.c_void_p, _go2_wt.DWORD, _go2_ct.POINTER(_go2_wt.DWORD), _go2_ct.c_void_p]
+            setupapi.SetupDiDestroyDeviceInfoList.argtypes = [_go2_ct.c_void_p]
+
+            found = None
+            idx = 0
+            try:
+                while True:
+                    did = SP_DID()
+                    did.cbSize = _go2_ct.sizeof(SP_DID)
+                    if not setupapi.SetupDiEnumDeviceInterfaces(hinfo, None, _go2_ct.byref(guid), idx, _go2_ct.byref(did)):
+                        break
+                    idx += 1
+                    req = _go2_wt.DWORD(0)
+                    setupapi.SetupDiGetDeviceInterfaceDetailW(hinfo, _go2_ct.byref(did), None, 0, _go2_ct.byref(req), None)
+                    if req.value == 0:
+                        continue
+                    buf = _go2_ct.create_string_buffer(req.value)
+                    _go2_ct.cast(buf, _go2_ct.POINTER(_go2_wt.DWORD))[0] = 8 if _go2_ct.sizeof(_go2_ct.c_void_p) == 8 else 6
+                    if setupapi.SetupDiGetDeviceInterfaceDetailW(hinfo, _go2_ct.byref(did), buf, req.value, None, None):
+                        p = _go2_ct.wstring_at(_go2_ct.addressof(buf) + 4)
+                        pl = p.lower()
+                        if "vid_17ef" in pl and any(x in pl for x in self.GO2_PIDS):
+                            h = k32.CreateFileW(p, 0, 3, None, 3, 0, None)
+                            if self._valid_handle(h):
+                                pp = _go2_ct.c_void_p()
+                                if hid.HidD_GetPreparsedData(h, _go2_ct.byref(pp)):
+                                    caps = HIDP_CAPS()
+                                    if hid.HidP_GetCaps(pp, _go2_ct.byref(caps)) == 0x00110000:
+                                        if caps.UsagePage == 0xFFA0 and caps.OutputReportByteLength == 64:
+                                            found = p
+                                    hid.HidD_FreePreparsedData(pp)
+                                k32.CloseHandle(h)
+                            if found:
+                                break
+            finally:
+                setupapi.SetupDiDestroyDeviceInfoList(hinfo)
+            return found
+        except Exception:
+            return None
+
+    def _tx_unlocked(self, sub_cmd: int, data: list[int]) -> bool:
+        pkt = self.build_rgb_packet(sub_cmd, data)
+        cbuf = _go2_ct.create_string_buffer(pkt, 64)
+        wr = _go2_wt.DWORD(0)
+        ok = bool(self._k32.WriteFile(self._handle, cbuf, 64, _go2_ct.byref(wr), None)) and wr.value == 64
+        if not ok:
+            ok = bool(self._hid.HidD_SetOutputReport(self._handle, cbuf, 64))
+        return ok
+
+    def set_color(self, r: int, g: int, b: int, bri_pct: int = 82) -> bool:
+        if not self._init_win32():
+            return False
+        rgb = (
+            max(0, min(255, int(r))),
+            max(0, min(255, int(g))),
+            max(0, min(255, int(b))),
+            max(15, min(100, int(bri_pct))),
+        )
+        with self._lock:
+            now = _go2_time.monotonic()
+            if rgb == self._last_rgb and (now - self._last_ts) < 2.5:
+                return True
+            # 12Hz (85ms) MCU rate guard prevents controller HID report saturation during rapid scrubbing
+            wait_s = 0.085 - (now - self._last_ts)
+            if 0.0 < wait_s <= 0.085:
+                _go2_time.sleep(wait_s)
+                now = _go2_time.monotonic()
+
+            if not self._valid_handle(self._handle):
+                self._mode_armed = False
+                if not self._path:
+                    self._path = self._discover_path()
+                if not self._path:
+                    return False
+                h = self._k32.CreateFileW(self._path, 0x40000000, 3, None, 3, 0, None)
+                if not self._valid_handle(h):
+                    self._path = None
+                    return False
+                self._handle = h
+
+            try:
+                if not self._mode_armed:
+                    self._tx_unlocked(0x02, [0x02])  # LIGHT_MODE_SEL -> RGB_MODE_CUSTOM
+                    _go2_time.sleep(0.018)
+                    self._tx_unlocked(0x03, [0x01])  # LIGHT_PROFILE_SEL -> Profile 1
+                    _go2_time.sleep(0.018)
+                    # Sync all 3 profile slots once on initial arm so active profile always matches
+                    for slot in (0x04, 0x05, 0x06):
+                        self._tx_unlocked(slot, [0x00, rgb[0], rgb[1], rgb[2], rgb[3], 50])
+                        _go2_time.sleep(0.012)
+                    self._mode_armed = True
+                    self._last_rgb = rgb
+                    self._last_ts = _go2_time.monotonic()
+                    return True
+
+                if not self._tx_unlocked(0x04, [0x00, rgb[0], rgb[1], rgb[2], rgb[3], 50]):
+                    # Controller likely slept or detached; close & re-discover on next frame
+                    self._close_unlocked()
+                    self._path = None
+                    return False
+
+                self._last_rgb = rgb
+                self._last_ts = _go2_time.monotonic()
+                return True
+            except Exception:
+                self._close_unlocked()
+                self._path = None
+                return False
+
+
+_GO2_HID_SINGLETON = _LegionGo2DirectHID()
+
+if "send_openrgb_color" in globals():
+    _orig_send_openrgb_color = send_openrgb_color
+
+    def send_openrgb_color(host="127.0.0.1", port=6742, rgb=(0, 216, 255), timeout=0.35):
+        go2_ok = _GO2_HID_SINGLETON.set_color(rgb[0], rgb[1], rgb[2], 82)
+        orgb_devs = 0
+        try:
+            orgb_devs = _orig_send_openrgb_color(host=host, port=port, rgb=rgb, timeout=timeout)
+        except Exception:
+            orgb_devs = 0
+        return int(orgb_devs or 0) + (1 if go2_ok else 0)
+# === END AETHER GO2 DIRECT HID DRIVER v1.4.3 ===

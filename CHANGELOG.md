@@ -2,6 +2,16 @@
 
 All notable changes to **Aether Cinema Studio** will be documented in this file.
 
+## [1.4.3] - 2026-12-23
+
+### Added
+- **Native Zero-OpenRGB Lenovo Legion Go 2 Direct HID Driver (`legion_go_hid`):** Speaks 64-byte Report `0x05` (`SET_RGB_CFG 0x10`) directly to `VID_17EF&PID_61EB..61EE` (`UsagePage 0xFFA0`) via Win32 `hid.dll` with 12Hz MCU rate-limiting and automatic sleep/detach re-arming—no OpenRGB or Legion Space required
+
+### Fixed
+- Added explicit 64-bit `ctypes` Win32 `HANDLE` signatures for Python 3.11–3.15 stability
+- Added Win32 single-instance mutex + clean `WM_DELETE_WINDOW` teardown so `pythonw.exe` never lingers in the background
+- Hardened Any-AI JSON palette parser against wrapper objects, `"28%"` strings, `#RRGGBBAA` alpha hexes, and >48% brightness values
+
 ## [1.4.2] - 2026-12-22
 
 ### Added

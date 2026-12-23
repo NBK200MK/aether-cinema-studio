@@ -21,7 +21,7 @@
 
 HDMI sync boxes average the outer 5% of edge pixels—breaking on streaming HDCP DRM, washing out Mini-LED/OLED black floors with bright sky glare, and missing off-screen tension completely.
 
-**Aether Cinema Studio (`v1.4.2`)** treats a plain `.srt` subtitle file (especially Hearing-Impaired **SDH** tracks with `[SONAR PINGING]`, `[HULL CREAKING]`, `[ALARM BLARING]`) as a **timecoded lighting screenplay**, keeping room illumination inside a calibrated **14%–48% chiaroscuro brightness envelope**.
+**Aether Cinema Studio (`v1.4.3`)** treats a plain `.srt` subtitle file (especially Hearing-Impaired **SDH** tracks with `[SONAR PINGING]`, `[HULL CREAKING]`, `[ALARM BLARING]`) as a **timecoded lighting screenplay**, keeping room illumination inside a calibrated **14%–48% chiaroscuro brightness envelope**.
 
 ---
 
@@ -82,7 +82,8 @@ Click **`💡 Lights & Strips Swarm…`** in the top bar (or **`🔍 1-Click Aut
 | `wled_udp` | **$5–$12 ESP8266/ESP32 + WS2812B/SK6812 Addressable Strips** | UDP `:21324` (`DRGB` up to 490px/strip + 2-color pixel gradients) |
 | `magichome_tcp` | **$7–$14 MagicHome / Flux-LED / Zengge Wi-Fi 5050 RGB Strips** | TCP `:5577` (8-byte `0x31` RGB + modulo-256 checksum + auto wake) |
 | `usb_adalight` | **$9–$15 Generic USB PC Ambient Strips (CH340 / Arduino / RP2040)** | Win32 `kernel32.dll` `COM1–32` @ 115200 (`Ada` XOR header — zero `pyserial`) |
-| `openrgb_tcp` | **Lenovo Legion Go 2 Sticks, Keyboards & PC Motherboard ARGB** | TCP `127.0.0.1:6742` (Native `ORGB` binary SDK protocol) |
+| `legion_go_hid` | **Lenovo Legion Go / Go 2 Thumbstick Rings (Zero OpenRGB Needed!)** | Direct Win32 `hid.dll` `VID_17EF` (`0xFFA0` 64B Report `0x05` + 12Hz Guard) |
+| `openrgb_tcp` | **RGB Keyboards, Mice & PC Motherboard 5V ARGB Headers** | TCP `127.0.0.1:6742` (Native `ORGB` binary SDK protocol) |
 | `lifx_udp` | **LIFX Smart Bulbs, Beams & Z-Strips** | UDP `:56700` (49B `SetColor` + 42B `SetPower` + 12Hz Anti-Lockup Coalescer) |
 | `wiz_udp` | **$8 WiZ / Philips Smart Wi-Fi Bulbs & Strips** | UDP `:38899` (Local JSON `setPilot` + 10–100% hardware dimming) |
 | `govee_udp` | **Govee Wi-Fi RGBIC Strips & Bars** *(enable LAN Control in Govee app)* | UDP `:4003` (`colorwc` + `brightness`, multicast discovery `:4001`) |
@@ -125,6 +126,7 @@ The turnkey installer, Win32 DPAPI vault (`crypt32.dll`), and zero-`pyserial` US
 
 - [x] 9 native zero-`pip` smart-light & generic LED strip protocols (`v1.4.1`)
 - [x] Universal Any-Movie ASC / Company-3 Master Colorist Bridge (`v1.4.2`)
+- [x] Native Zero-OpenRGB Lenovo Legion Go 2 Direct Win32 HID Thumbstick Driver (`v1.4.3`)
 - [ ] Cross-platform Linux / SteamOS / macOS keyring & POSIX serial fallback
 - [ ] Optional real-time WASAPI audio-peak accent layer when watching unsubtitled live sports/concerts
 - [ ] Bundled `.rmskin` P31-phosphor Rainmeter cyberdeck HUD package

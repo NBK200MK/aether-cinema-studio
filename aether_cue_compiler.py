@@ -986,6 +986,17 @@ _JUNK_TOKENS = _op_re.compile(
     _op_re.IGNORECASE,
 )
 
+_EXPECTED_ARCHETYPES = (
+    "ABYSSAL_ISOLATION",
+    "COMMAND_TELEMETRY",
+    "SONAR_PING_CADENCE",
+    "TACTICAL_SUBMERSIBLE",
+    "HULL_HAZARD",
+    "BIOLUM_CONTACT",
+    "SURFACE_BREATH",
+    "FINAL_ASCENT",
+)
+
 
 def clean_release_movie_title(raw_name: str) -> str:
     s = str(raw_name or "").strip()
@@ -1002,7 +1013,32 @@ def clean_release_movie_title(raw_name: str) -> str:
     return f"{s} ({year})" if year and year not in s else s
 
 
+def _clean_hex6(val, fallback: str = "#00D8FF") -> str:
+    s = str(val or "").strip().upper()
+    m = _op_re.search(r"#?([0-9A-F]{6})(?:[0-9A-F]{2})?\b", s)
+    if m:
+        return "#" + m.group(1)
+    m3 = _op_re.search(r"#([0-9A-F]{3})\b", s)
+    if m3:
+        c = m3.group(1)
+        return f"#{c[0]*2}{c[1]*2}{c[2]*2}"
+    return fallback
+
+
+def _clean_num(val, lo: int, hi: int, default: int) -> int:
+    if isinstance(val, (int, float)):
+        n = int(round(val))
+    else:
+        m = _op_re.search(r"-?\d+(?:\.\d+)?", str(val or ""))
+        n = int(round(float(m.group(0)))) if m else default
+    return max(lo, min(hi, n))
+
+
 def extract_ai_palette_json(raw_clip: str) -> dict:
+    '''Bulletproof AI JSON extractor & sanitizer: handles markdown fences, trailing commas,
+    wrapper keys ('states'/'palette'/'archetypes'), percentage strings ('28%'), 8-char #RRGGBBAA
+    alpha hex codes, and enforces the 14-48% dark-room Mini-LED/OLED brightness ceiling.
+    '''
     txt = str(raw_clip or "").strip()
     txt = _op_re.sub(r"^```(?:json)?\s*", "", txt, flags=_op_re.IGNORECASE)
     txt = _op_re.sub(r"\s*```$", "", txt)
@@ -1012,9 +1048,42 @@ def extract_ai_palette_json(raw_clip: str) -> dict:
         raise ValueError("No JSON object { ... } found in clipboard.")
     blob = _op_re.sub(r",\s*([}\]])", r"\1", txt[start : end + 1])
     parsed = _op_json.loads(blob)
-    if isinstance(parsed, dict) and "states" in parsed and isinstance(parsed["states"], dict):
-        return parsed["states"]
-    return parsed
+    if not isinstance(parsed, dict):
+        raise ValueError("Clipboard JSON root must be an object.")
+    for wrap_key in ("states", "palette", "archetypes", "cues", "profiles"):
+        if wrap_key in parsed and isinstance(parsed[wrap_key], dict):
+            parsed = parsed[wrap_key]
+            break
+
+    cleaned = {}
+    for key, val in parsed.items():
+        k_up = str(key).strip().upper()
+        if k_up not in _EXPECTED_ARCHETYPES or not isinstance(val, dict):
+            continue
+        entry = dict(val)
+        hdr = _op_re.sub(r"[\r\n\[\]!]+", " ", str(entry.get("hud_header") or k_up)).strip().upper()[:28]
+        entry["hud_header"] = hdr or k_up
+        hsbk = entry.get("lifx_hsbk")
+        if isinstance(hsbk, (list, tuple)) and len(hsbk) >= 4:
+            entry["lifx_hsbk"] = [
+                _clean_num(hsbk[0], 0, 360, 205),
+                _clean_num(hsbk[1], 0, 100, 80),
+                _clean_num(hsbk[2], 14, 48, 24),
+                _clean_num(hsbk[3], 1800, 7500, 3500),
+            ]
+        else:
+            entry["lifx_hsbk"] = [205, 80, 24, 3500]
+        pri = _clean_hex6(entry.get("phosphor_primary"), "#00D8FF")
+        sec = _clean_hex6(entry.get("phosphor_secondary"), pri)
+        stk = _clean_hex6(entry.get("stick_rgb"), pri)
+        entry["phosphor_primary"] = pri
+        entry["phosphor_secondary"] = sec
+        entry["stick_rgb"] = stk
+        cleaned[k_up] = entry
+
+    if not cleaned:
+        raise ValueError("JSON did not contain any valid Aether lighting archetype keys.")
+    return cleaned
 
 
 def build_op_colorist_spell(

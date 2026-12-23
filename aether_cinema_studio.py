@@ -1318,9 +1318,13 @@ def main(argv: list[str] | None = None) -> int:
 
 # === BEGIN AETHER STUDIO OP SPELL UI v1.4.2 ===
 def _install_op_spell_ui():
+    import ctypes as _ct
     import json as _json
+    import os as _os
+    import sys as _sys
     import tkinter as _tk
     import aether_cue_compiler as _acc
+    import aether_hardware_bridge as _ahb
     if getattr(AetherCinemaApp, "_op_spell_v142", False):
         return
     AetherCinemaApp._op_spell_v142 = True
@@ -1336,10 +1340,54 @@ def _install_op_spell_ui():
         return None
 
     def _patched_init(self, *args, **kwargs):
+        # Prevent duplicate background pythonw instances fighting over UDP :56700 & Go 2 HID
+        if _sys.platform == "win32" and not getattr(AetherCinemaApp, "_singleton_mutex", None):
+            try:
+                mtx = _ct.windll.kernel32.CreateMutexW(None, False, "Local\\AetherCinemaStudio_Singleton_v143")
+                if _ct.windll.kernel32.GetLastError() == 183:
+                    hw = _ct.windll.user32.FindWindowW(None, "Aether Cinema Studio")
+                    if hw:
+                        _ct.windll.user32.ShowWindow(hw, 9)
+                        _ct.windll.user32.SetForegroundWindow(hw)
+                    raise SystemExit(0)
+                AetherCinemaApp._singleton_mutex = mtx
+            except SystemExit:
+                raise
+            except Exception:
+                pass
+
         _orig_init(self, *args, **kwargs)
+        self._closing_studio = False
         self.op_movie_var = _tk.StringVar(value="")
         self.op_vibe_var = _tk.StringVar(value="")
         self._last_seen_manifest_title = ""
+
+        # Deterministic clean shutdown so pythonw.exe never lingers as an orphan process
+        def _on_clean_close():
+            self._closing_studio = True
+            try:
+                br = getattr(self, "bridge", None)
+                if br is not None and hasattr(br, "close"):
+                    br.close()
+            except Exception:
+                pass
+            try:
+                go2 = getattr(_ahb, "_GO2_HID_SINGLETON", None)
+                if go2 is not None:
+                    go2.close()
+            except Exception:
+                pass
+            try:
+                self.root.quit()
+                self.root.destroy()
+            except Exception:
+                pass
+            _os._exit(0)
+
+        try:
+            self.root.protocol("WM_DELETE_WINDOW", _on_clean_close)
+        except Exception:
+            pass
 
         copy_btn = _find_button(self.root, "Copy Prompt")
         paste_btn = _find_button(self.root, "Paste & Apply")
@@ -1413,9 +1461,15 @@ def _install_op_spell_ui():
 
         if paste_btn is not None:
             _orig_paste_cmd = paste_btn.cget("command")
+
             def _on_paste_op_palette():
                 try:
                     raw = self.root.clipboard_get()
+                except Exception:
+                    if hasattr(self, "status_var"):
+                        self.status_var.set("Clipboard does not contain text yet - copy the AI's JSON reply first!")
+                    return
+                try:
                     clean_states = _acc.extract_ai_palette_json(raw)
                     self.root.clipboard_clear()
                     self.root.clipboard_append(_json.dumps(clean_states))
@@ -1423,13 +1477,18 @@ def _install_op_spell_ui():
                     typed = self.op_movie_var.get().strip()
                     if typed and getattr(self, "manifest", None):
                         self.manifest["movie_title"] = typed
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if hasattr(self, "status_var"):
+                        self.status_var.set(f"Clipboard JSON check: {exc}")
+                    return
                 if _orig_paste_cmd:
                     self.root.tk.call(_orig_paste_cmd)
+
             paste_btn.configure(command=_on_paste_op_palette)
 
         def _poll_manifest_title():
+            if getattr(self, "_closing_studio", False):
+                return
             try:
                 man = getattr(self, "manifest", None) or {}
                 mt = str(man.get("movie_title") or "").strip()
@@ -1440,7 +1499,11 @@ def _install_op_spell_ui():
                         self.op_movie_var.set(cleaned)
             except Exception:
                 pass
-            self.root.after(600, _poll_manifest_title)
+            try:
+                self.root.after(600, _poll_manifest_title)
+            except Exception:
+                pass
+
         self.root.after(600, _poll_manifest_title)
 
     AetherCinemaApp.__init__ = _patched_init
