@@ -70,7 +70,7 @@ def build_acoustic_phrase_index(cues: list[dict], max_phrases: int = 1800) -> li
         joined = " ".join(cleaned_lines)
         if not joined:
             continue
-        clauses = [cl.strip() for cl in re.split(r"[.?!;\u2014\u2013]+", joined) if cl.strip()] or [joined]] or [joined]
+        clauses = [cl.strip() for cl in re.split(r"[.?!;\u2014\u2013]+", joined) if cl.strip()] or [joined]
         dur = max(0.6, en_f - st_f)
         for idx, cl in enumerate(clauses):
             norm = re.sub(r"\s+", " ", _CLEAN_RE.sub(" ", cl).strip())
